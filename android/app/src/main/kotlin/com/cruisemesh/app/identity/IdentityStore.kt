@@ -14,6 +14,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import uniffi.cruisemesh_core.Identity
 import uniffi.cruisemesh_core.CoreBackupException
+import uniffi.cruisemesh_core.coreIdentityEnsureKem
 import uniffi.cruisemesh_core.decodeIdentityBytes
 import uniffi.cruisemesh_core.encodeIdentityBytes
 
@@ -26,7 +27,8 @@ private const val TRANSFORMATION = "AES/GCM/NoPadding"
 private const val GCM_TAG_LENGTH_BITS = 128
 
 /**
- * Persists the on-device [Identity] (Ed25519 + X25519 secret key material)
+ * Persists the on-device [Identity] (Ed25519 + X25519 secret key material, and
+ * the ML-KEM-1024 seed for hybrid post-quantum sealing)
  * across app restarts, encrypted with an AES-256-GCM key that lives in the
  * Android Keystore and never leaves it. `core/src/identity.rs` deliberately
  * doesn't persist anything itself -- its doc comment calls out Android
@@ -36,7 +38,23 @@ private const val GCM_TAG_LENGTH_BITS = 128
  */
 object IdentityStore {
 
+    /**
+     * Load the stored identity, upgrading it with an ML-KEM-1024 seed (hybrid
+     * post-quantum sealing) the first time a build that knows about the seed
+     * loads an identity saved without one. Synchronized so two callers racing
+     * at start mint one seed between them, not two: the key announced to
+     * contacts must be the key that stays on disk.
+     */
+    @Synchronized
     fun load(context: Context): Identity? {
+        val stored = loadStored(context) ?: return null
+        if (stored.kemSeed != null) return stored
+        val upgraded = coreIdentityEnsureKem(stored)
+        save(context, upgraded, durable = true)
+        return upgraded
+    }
+
+    private fun loadStored(context: Context): Identity? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val ciphertext = prefs.getString(PREF_CIPHERTEXT, null)?.let { decodeBase64(it) } ?: return null
         val iv = prefs.getString(PREF_IV, null)?.let { decodeBase64(it) } ?: return null
@@ -61,6 +79,7 @@ object IdentityStore {
      * @param durable when the caller is about to exit the process (restore),
      *   write synchronously so the identity cannot be lost in flight.
      */
+    @Synchronized
     fun save(context: Context, identity: Identity, durable: Boolean = false) {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())

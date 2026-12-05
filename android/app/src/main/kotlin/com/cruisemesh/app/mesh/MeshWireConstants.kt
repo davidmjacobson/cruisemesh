@@ -24,6 +24,12 @@ internal const val KIND_GROUP_METADATA_UPDATE: UByte = 19u
  */
 internal const val KIND_ROSTER_GOSSIP: UByte = 21u
 
+/**
+ * Hybrid post-quantum sealing: a contact's ML-KEM-1024 public key, sealed
+ * pairwise. Mirrors core's `KIND_KEM_KEY`.
+ */
+internal const val KIND_KEM_KEY: UByte = 22u
+
 /** `receipt_type` values (DESIGN.md §7.2): delivered = recipient decrypted and stored it, read = recipient viewed the chat. */
 internal const val RECEIPT_TYPE_DELIVERED: UByte = 1u
 internal const val RECEIPT_TYPE_READ: UByte = 2u

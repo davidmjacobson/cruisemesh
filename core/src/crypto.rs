@@ -57,13 +57,54 @@
 //! [`crate::groups`]. Until then, and until the legacy open path below is
 //! removed, a version-1 body can still be forwarded in the way described
 //! above. Both remaining steps are tracked in issue #497.
+//!
+//! ## Version 3: hybrid post-quantum key establishment
+//!
+//! Versions 1 and 2 agree their one-time key with X25519 alone, and relays
+//! store the ciphertext. A future quantum computer could therefore recover a
+//! message harvested today. Version 3 adds ML-KEM-1024 (FIPS 203) beside the
+//! X25519 exchange, so the message key stays secret unless *both* are broken.
+//!
+//! ```text
+//! envelope = 0x03 || eph_x25519_pk(32) || mlkem_ct(1568) || AES-256-GCM(padded body) || tag(16)
+//! ss_x     = X25519(eph_sk, recipient_agree_pk)          (refused if non-contributory)
+//! ss_kem, mlkem_ct = ML-KEM-1024.Encaps(recipient_kem_pk)
+//! okm(44)  = HKDF-SHA-384(salt = "cruisemesh/hybrid-seal/v3",
+//!                         ikm  = ss_kem || ss_x,
+//!                         info = frame(mlkem_ct) || frame(eph_x25519_pk)
+//!                             || frame(recipient_agree_pk) || frame(recipient_kem_pk))
+//! key      = okm[0..32], nonce = okm[32..44]
+//! aad      = the envelope header: 0x03 || eph_x25519_pk || mlkem_ct
+//! ```
+//!
+//! The KDF input carries both shared secrets, the KEM ciphertext and every
+//! public key in play, the same shape as the X-Wing and TLS hybrid combiners:
+//! no key or ciphertext substitution yields the same message key. Each
+//! envelope draws a fresh ephemeral X25519 key and a fresh encapsulation, so
+//! the derived key is used exactly once and a derived nonce is safe. The
+//! signed body inside is the version-2 body, bound to the recipient's X25519
+//! key ([`SignatureBinding::Pairwise`]); a version-3 envelope is never opened
+//! under the legacy rule. The signature itself is still Ed25519.
+//!
+//! Version 3 is sealed only to a contact who has announced an ML-KEM key
+//! ([`crate::KIND_KEM_KEY`]); everyone else still gets [`SEAL_ENVELOPE_VERSION`].
+//! A build that predates version 3 never receives one, because it never
+//! announces a key. Once a contact's key is known, the store seals version 3
+//! to them unconditionally and has no fallback (see
+//! `MessageStore::seal_to_contact`).
 
 use std::borrow::Cow;
 
+use aes_gcm::aead::Payload;
+use aes_gcm::{Aes256Gcm, KeyInit as _};
 use crypto_box::aead::{Aead, AeadCore};
 use crypto_box::{PublicKey, SalsaBox, SecretKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand_core::OsRng;
+use hkdf::Hkdf;
+use ml_kem::kem::{Decapsulate, Encapsulate, KeyExport};
+use ml_kem::{MlKem1024, Seed};
+use rand_core::{OsRng, RngCore};
+use sha2::Sha384;
 
 use crate::identity::derive_user_id;
 use crate::{CoreError, Identity};
@@ -97,6 +138,24 @@ const SEAL_ENVELOPE_VERSION: u8 = if SEAL_BOUND_SIGNATURE {
 } else {
     ENVELOPE_VERSION_LEGACY
 };
+/// Hybrid post-quantum pairwise envelope: X25519 + ML-KEM-1024 key
+/// establishment, AES-256-GCM, version-2 (bound) signature inside. See the
+/// module docs ("Version 3").
+pub(crate) const ENVELOPE_VERSION_HYBRID: u8 = 3;
+/// Length of an ML-KEM-1024 encapsulation (public) key, FIPS 203 table 3.
+pub const KEM_PUBLIC_KEY_LEN: usize = 1568;
+/// Length of an ML-KEM-1024 ciphertext, FIPS 203 table 3.
+pub const KEM_CIPHERTEXT_LEN: usize = 1568;
+/// Length of the stored ML-KEM decapsulation-key seed `d || z` (FIPS 203
+/// §7.1); the seed is the preferred private-key serialization.
+pub const KEM_SEED_LEN: usize = 64;
+const HYBRID_HEADER_LEN: usize = 1 + EPHEMERAL_PK_LEN + KEM_CIPHERTEXT_LEN;
+const HYBRID_TAG_LEN: usize = 16;
+const HYBRID_KEY_LEN: usize = 32;
+const HYBRID_NONCE_LEN: usize = 12;
+/// HKDF salt for the version-3 combiner: a fixed domain label, so these keys
+/// can never coincide with keys derived for anything else.
+const HYBRID_KDF_SALT: &[u8] = b"cruisemesh/hybrid-seal/v3";
 const EPHEMERAL_PK_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
 pub(crate) const PAD_BUCKET: usize = 256;
@@ -241,10 +300,172 @@ fn seal_message_as_version(
     Ok(envelope)
 }
 
-/// Open a sealed envelope with `recipient`'s X25519 key, verify the embedded
+/// Sign `payload`, pad it, and seal it as a version-3 hybrid envelope to a
+/// recipient holding both `recipient_agree_pk` (X25519) and
+/// `recipient_kem_pk` (ML-KEM-1024). See the module docs ("Version 3").
+///
+/// Never falls back to a classical envelope: a malformed KEM key is an error.
+pub(crate) fn seal_message_hybrid(
+    sender: &Identity,
+    recipient_agree_pk: &[u8],
+    recipient_kem_pk: &[u8],
+    payload: &[u8],
+) -> Result<Vec<u8>, CoreError> {
+    let recipient_pk = public_key_from_bytes(recipient_agree_pk)?;
+    let kem_ek = kem_encapsulation_key_from_bytes(recipient_kem_pk)?;
+    let padded = sign_and_pad(
+        sender,
+        SignatureBinding::Pairwise {
+            recipient_agree_pk: recipient_pk.as_bytes(),
+        },
+        payload,
+    )?;
+
+    let ephemeral_sk = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+    let ephemeral_pk = x25519_dalek::PublicKey::from(&ephemeral_sk);
+    let ss_x =
+        ephemeral_sk.diffie_hellman(&x25519_dalek::PublicKey::from(*recipient_pk.as_bytes()));
+    if !ss_x.was_contributory() {
+        return Err(CoreError::Crypto("non-contributory X25519 key".to_string()));
+    }
+    let (kem_ct, ss_kem) = kem_ek.encapsulate();
+
+    let mut envelope = Vec::with_capacity(HYBRID_HEADER_LEN + padded.len() + HYBRID_TAG_LEN);
+    envelope.push(ENVELOPE_VERSION_HYBRID);
+    envelope.extend_from_slice(ephemeral_pk.as_bytes());
+    envelope.extend_from_slice(kem_ct.as_slice());
+    let (key, nonce) = hybrid_message_key(
+        ss_kem.as_slice(),
+        ss_x.as_bytes(),
+        kem_ct.as_slice(),
+        ephemeral_pk.as_bytes(),
+        recipient_pk.as_bytes(),
+        recipient_kem_pk,
+    )?;
+    let cipher = Aes256Gcm::new_from_slice(&key).expect("fixed AES-256 key size");
+    let ciphertext = cipher
+        .encrypt(
+            aes_gcm::Nonce::from_slice(&nonce),
+            Payload {
+                msg: &padded,
+                aad: &envelope,
+            },
+        )
+        .map_err(|_| CoreError::Crypto("seal failed".to_string()))?;
+    envelope.extend_from_slice(&ciphertext);
+    Ok(envelope)
+}
+
+/// The version-3 combiner: HKDF-SHA-384 over both shared secrets, keyed to
+/// the KEM ciphertext and every public key involved. Returns the AES-256 key
+/// and the GCM nonce.
+fn hybrid_message_key(
+    ss_kem: &[u8],
+    ss_x: &[u8],
+    kem_ct: &[u8],
+    ephemeral_pk: &[u8],
+    recipient_agree_pk: &[u8],
+    recipient_kem_pk: &[u8],
+) -> Result<([u8; HYBRID_KEY_LEN], [u8; HYBRID_NONCE_LEN]), CoreError> {
+    let mut ikm = Vec::with_capacity(ss_kem.len() + ss_x.len());
+    ikm.extend_from_slice(ss_kem);
+    ikm.extend_from_slice(ss_x);
+    let mut info = Vec::with_capacity(16 + kem_ct.len() + 64 + recipient_kem_pk.len());
+    write_framed(&mut info, kem_ct)?;
+    write_framed(&mut info, ephemeral_pk)?;
+    write_framed(&mut info, recipient_agree_pk)?;
+    write_framed(&mut info, recipient_kem_pk)?;
+    let mut okm = [0u8; HYBRID_KEY_LEN + HYBRID_NONCE_LEN];
+    Hkdf::<Sha384>::new(Some(HYBRID_KDF_SALT), &ikm)
+        .expand(&info, &mut okm)
+        .map_err(|_| CoreError::Crypto("hybrid key derivation failed".to_string()))?;
+    ikm.fill(0);
+    let mut key = [0u8; HYBRID_KEY_LEN];
+    let mut nonce = [0u8; HYBRID_NONCE_LEN];
+    key.copy_from_slice(&okm[..HYBRID_KEY_LEN]);
+    nonce.copy_from_slice(&okm[HYBRID_KEY_LEN..]);
+    okm.fill(0);
+    Ok((key, nonce))
+}
+
+/// Open a version-3 envelope with the recipient's X25519 secret and ML-KEM
+/// seed.
+fn open_hybrid(
+    agree_sk: &[u8],
+    kem_seed: &[u8],
+    sealed: &[u8],
+) -> Result<OpenedMessage, CoreError> {
+    if sealed.len() < HYBRID_HEADER_LEN + HYBRID_TAG_LEN {
+        return Err(CoreError::Crypto("envelope too short".to_string()));
+    }
+    let (header, ciphertext) = sealed.split_at(HYBRID_HEADER_LEN);
+    let ephemeral_pk_bytes = &header[1..1 + EPHEMERAL_PK_LEN];
+    let kem_ct_bytes = &header[1 + EPHEMERAL_PK_LEN..];
+
+    let recipient_sk = secret_key_from_bytes(agree_sk)?;
+    let own_agree_pk = recipient_sk.public_key();
+    let x_sk = x25519_dalek::StaticSecret::from(
+        <[u8; 32]>::try_from(agree_sk).map_err(|_| key_len_err(32, agree_sk.len()))?,
+    );
+    let ephemeral_arr: [u8; 32] = ephemeral_pk_bytes
+        .try_into()
+        .map_err(|_| key_len_err(32, ephemeral_pk_bytes.len()))?;
+    let ss_x = x_sk.diffie_hellman(&x25519_dalek::PublicKey::from(ephemeral_arr));
+    if !ss_x.was_contributory() {
+        return Err(CoreError::Crypto("open failed".to_string()));
+    }
+
+    let kem_dk = kem_decapsulation_key_from_seed(kem_seed)?;
+    let own_kem_pk = kem_dk.encapsulation_key().to_bytes();
+    let kem_ct = ml_kem::ml_kem_1024::Ciphertext::try_from(kem_ct_bytes)
+        .map_err(|_| CoreError::Crypto("invalid ML-KEM ciphertext length".to_string()))?;
+    // ML-KEM decapsulation never fails: a ciphertext for any other key yields
+    // an unrelated (implicit-rejection) secret, and the AEAD below refuses it.
+    let ss_kem = kem_dk.decapsulate(&kem_ct);
+
+    let (key, nonce) = hybrid_message_key(
+        ss_kem.as_slice(),
+        ss_x.as_bytes(),
+        kem_ct_bytes,
+        ephemeral_pk_bytes,
+        own_agree_pk.as_bytes(),
+        own_kem_pk.as_slice(),
+    )?;
+    let cipher = Aes256Gcm::new_from_slice(&key).expect("fixed AES-256 key size");
+    let padded = cipher
+        .decrypt(
+            aes_gcm::Nonce::from_slice(&nonce),
+            Payload {
+                msg: ciphertext,
+                aad: header,
+            },
+        )
+        .map_err(|_| CoreError::Crypto("open failed".to_string()))?;
+    // As for version 2, the binding is this device's own X25519 key, never a
+    // value read from the envelope.
+    open_signed_payload(
+        &padded,
+        SignatureBinding::Pairwise {
+            recipient_agree_pk: own_agree_pk.as_bytes(),
+        },
+    )
+}
+
+/// Open a sealed envelope with `recipient`'s keys, verify the embedded
 /// signature, and return the sender's UserID alongside the plaintext payload.
+///
+/// Opens every pairwise version this build knows: 1 and 2 with the X25519
+/// key, 3 (hybrid) with the X25519 key and the identity's ML-KEM seed.
 #[uniffi::export]
 pub fn open_message(recipient: Identity, sealed: Vec<u8>) -> Result<OpenedMessage, CoreError> {
+    if sealed.first() == Some(&ENVELOPE_VERSION_HYBRID) {
+        let Some(kem_seed) = recipient.kem_seed.as_deref() else {
+            return Err(CoreError::Crypto(
+                "hybrid envelope but this identity holds no ML-KEM key".to_string(),
+            ));
+        };
+        return open_hybrid(&recipient.agree_sk, kem_seed, &sealed);
+    }
     open_sealed_with_agree_sk(&recipient.agree_sk, &sealed)
 }
 
@@ -267,6 +488,13 @@ pub(crate) fn open_sealed_with_agree_sk(
     }
     let (version, rest) = sealed.split_at(1);
     let version = version[0];
+    if version == ENVELOPE_VERSION_HYBRID {
+        // A bare X25519 secret (an inbox key) has no ML-KEM half, and nothing
+        // seals a hybrid envelope to one.
+        return Err(CoreError::Crypto(
+            "hybrid envelope needs an identity with an ML-KEM key".to_string(),
+        ));
+    }
     if version != ENVELOPE_VERSION_LEGACY && version != ENVELOPE_VERSION_BOUND {
         return Err(CoreError::Crypto(format!(
             "unsupported envelope version {version} (this client opens {ENVELOPE_VERSION_LEGACY} and {ENVELOPE_VERSION_BOUND})"
@@ -389,6 +617,39 @@ fn public_key_from_bytes(bytes: &[u8]) -> Result<PublicKey, CoreError> {
 fn secret_key_from_bytes(bytes: &[u8]) -> Result<SecretKey, CoreError> {
     let arr: [u8; 32] = bytes.try_into().map_err(|_| key_len_err(32, bytes.len()))?;
     Ok(SecretKey::from(arr))
+}
+
+/// A fresh, uniformly random ML-KEM-1024 seed `d || z`.
+pub(crate) fn generate_kem_seed() -> Vec<u8> {
+    let mut seed = vec![0u8; KEM_SEED_LEN];
+    OsRng.fill_bytes(&mut seed);
+    seed
+}
+
+fn kem_decapsulation_key_from_seed(
+    seed: &[u8],
+) -> Result<ml_kem::ml_kem_1024::DecapsulationKey, CoreError> {
+    let seed = Seed::try_from(seed).map_err(|_| key_len_err(KEM_SEED_LEN as u32, seed.len()))?;
+    Ok(ml_kem::DecapsulationKey::<MlKem1024>::from_seed(seed))
+}
+
+/// The ML-KEM-1024 encapsulation key for a stored seed.
+pub(crate) fn kem_public_key_from_seed(seed: &[u8]) -> Result<Vec<u8>, CoreError> {
+    Ok(kem_decapsulation_key_from_seed(seed)?
+        .encapsulation_key()
+        .to_bytes()
+        .to_vec())
+}
+
+/// Parse and validate (FIPS 203 §7.2 modulus check) an ML-KEM-1024
+/// encapsulation key.
+pub(crate) fn kem_encapsulation_key_from_bytes(
+    bytes: &[u8],
+) -> Result<ml_kem::ml_kem_1024::EncapsulationKey, CoreError> {
+    let key = ml_kem::Key::<ml_kem::ml_kem_1024::EncapsulationKey>::try_from(bytes)
+        .map_err(|_| key_len_err(KEM_PUBLIC_KEY_LEN as u32, bytes.len()))?;
+    ml_kem::ml_kem_1024::EncapsulationKey::new(&key)
+        .map_err(|_| CoreError::Crypto("invalid ML-KEM-1024 public key".to_string()))
 }
 
 pub(crate) fn key_len_err(expected: u32, actual: usize) -> CoreError {
@@ -715,6 +976,226 @@ mod tests {
         let alice = generate_identity();
         let bob = generate_identity();
         assert!(seal_message_as_version(&alice, &bob.agree_pk, b"x", 3).is_err());
+    }
+
+    // --- Version 3: hybrid X25519 + ML-KEM-1024 -----------------------------
+
+    fn kem_pk(identity: &Identity) -> Vec<u8> {
+        crate::core_identity_kem_public_key(identity.clone()).expect("identity has a KEM key")
+    }
+
+    /// An identity as a build that predates hybrid sealing holds it.
+    fn classical(identity: &Identity) -> Identity {
+        Identity {
+            kem_seed: None,
+            ..identity.clone()
+        }
+    }
+
+    #[test]
+    fn hybrid_seal_round_trips_and_identifies_sender() {
+        let alice = generate_identity();
+        let bob = generate_identity();
+
+        let sealed = seal_message_hybrid(
+            &alice,
+            &bob.agree_pk,
+            &kem_pk(&bob),
+            b"meet at the buffet at 6",
+        )
+        .unwrap();
+        assert_eq!(sealed[0], ENVELOPE_VERSION_HYBRID);
+        // version + X25519 ephemeral + ML-KEM ciphertext + one padded bucket + tag
+        assert_eq!(sealed.len(), 1 + 32 + KEM_CIPHERTEXT_LEN + 256 + 16);
+        let opened = open_message(bob, sealed).unwrap();
+        assert_eq!(opened.payload, b"meet at the buffet at 6");
+        assert_eq!(opened.sender_user_id, alice.user_id);
+    }
+
+    #[test]
+    fn hybrid_seal_is_randomized() {
+        let alice = generate_identity();
+        let bob = generate_identity();
+        let one = seal_message_hybrid(&alice, &bob.agree_pk, &kem_pk(&bob), b"x").unwrap();
+        let two = seal_message_hybrid(&alice, &bob.agree_pk, &kem_pk(&bob), b"x").unwrap();
+        assert_ne!(one[1..HYBRID_HEADER_LEN], two[1..HYBRID_HEADER_LEN]);
+        assert_ne!(one, two);
+    }
+
+    /// Interop, new receiver: an identity holding an ML-KEM key still opens
+    /// every classical envelope an older sender can produce.
+    #[test]
+    fn hybrid_capable_identity_opens_classical_envelopes() {
+        let old_sender = classical(&generate_identity());
+        let bob = generate_identity();
+        assert!(bob.kem_seed.is_some());
+        for version in [ENVELOPE_VERSION_LEGACY, ENVELOPE_VERSION_BOUND] {
+            let sealed =
+                seal_message_as_version(&old_sender, &bob.agree_pk, b"from an old build", version)
+                    .unwrap();
+            let opened = open_message(bob.clone(), sealed).unwrap();
+            assert_eq!(opened.payload, b"from an old build");
+            assert_eq!(opened.sender_user_id, old_sender.user_id);
+        }
+    }
+
+    /// Interop, old receiver: what this build seals to a contact without a
+    /// KEM key is the classical rollout version, which an identity with no
+    /// ML-KEM seed (an older build) opens; and a hybrid envelope that somehow
+    /// reached such an identity fails closed instead of misparsing.
+    #[test]
+    fn classical_identity_opens_default_seal_and_refuses_hybrid() {
+        let alice = generate_identity();
+        let old_bob = classical(&generate_identity());
+
+        let sealed = seal_message(alice.clone(), old_bob.agree_pk.clone(), b"hi".to_vec()).unwrap();
+        assert_eq!(sealed[0], SEAL_ENVELOPE_VERSION);
+        assert_eq!(
+            open_message(old_bob.clone(), sealed).unwrap().payload,
+            b"hi"
+        );
+
+        let bob_with_kem = core_identity_ensure_kem_for_test(&old_bob);
+        let hybrid =
+            seal_message_hybrid(&alice, &old_bob.agree_pk, &kem_pk(&bob_with_kem), b"hi").unwrap();
+        assert!(matches!(
+            open_message(old_bob, hybrid),
+            Err(CoreError::Crypto(_))
+        ));
+    }
+
+    fn core_identity_ensure_kem_for_test(identity: &Identity) -> Identity {
+        crate::core_identity_ensure_kem(identity.clone())
+    }
+
+    #[test]
+    fn hybrid_tampering_anywhere_fails_to_open() {
+        let alice = generate_identity();
+        let bob = generate_identity();
+        let sealed =
+            seal_message_hybrid(&alice, &bob.agree_pk, &kem_pk(&bob), b"meet at the buffet")
+                .unwrap();
+        // Ephemeral X25519 key, ML-KEM ciphertext (start and end), AEAD
+        // ciphertext, and the tag.
+        for index in [
+            1,
+            1 + EPHEMERAL_PK_LEN,
+            HYBRID_HEADER_LEN - 1,
+            HYBRID_HEADER_LEN,
+            sealed.len() - 1,
+        ] {
+            let mut tampered = sealed.clone();
+            tampered[index] ^= 0x01;
+            let err = open_message(bob.clone(), tampered).unwrap_err();
+            assert!(matches!(err, CoreError::Crypto(_)), "byte {index}: {err:?}");
+        }
+        assert!(open_message(bob.clone(), sealed[..sealed.len() - 1].to_vec()).is_err());
+        assert!(open_message(bob, sealed[..HYBRID_HEADER_LEN].to_vec()).is_err());
+    }
+
+    /// Breaking either half alone is not enough: the right X25519 key with
+    /// the wrong ML-KEM key, and the reverse, both fail.
+    #[test]
+    fn hybrid_needs_both_secrets() {
+        let alice = generate_identity();
+        let bob = generate_identity();
+        let mallory = generate_identity();
+        let sealed = seal_message_hybrid(&alice, &bob.agree_pk, &kem_pk(&bob), b"x").unwrap();
+
+        let right_x_wrong_kem = Identity {
+            kem_seed: mallory.kem_seed.clone(),
+            ..bob.clone()
+        };
+        assert!(open_message(right_x_wrong_kem, sealed.clone()).is_err());
+        let wrong_x_right_kem = Identity {
+            kem_seed: bob.kem_seed.clone(),
+            ..mallory
+        };
+        assert!(open_message(wrong_x_right_kem, sealed).is_err());
+    }
+
+    /// The hybrid body is the bound (version-2) body: Bob cannot forward
+    /// Alice's message to Carol under any envelope version.
+    #[test]
+    fn hybrid_body_resealed_to_a_third_party_fails_signature() {
+        let alice = generate_identity();
+        let bob = generate_identity();
+        let carol = generate_identity();
+        let to_bob =
+            seal_message_hybrid(&alice, &bob.agree_pk, &kem_pk(&bob), b"only for bob").unwrap();
+
+        // Bob decrypts it with his own keys...
+        let header = &to_bob[..HYBRID_HEADER_LEN];
+        let x_sk =
+            x25519_dalek::StaticSecret::from(<[u8; 32]>::try_from(&bob.agree_sk[..]).unwrap());
+        let eph: [u8; 32] = header[1..33].try_into().unwrap();
+        let ss_x = x_sk.diffie_hellman(&x25519_dalek::PublicKey::from(eph));
+        let dk = kem_decapsulation_key_from_seed(bob.kem_seed.as_deref().unwrap()).unwrap();
+        let ct = ml_kem::ml_kem_1024::Ciphertext::try_from(&header[33..]).unwrap();
+        let ss_kem = dk.decapsulate(&ct);
+        let (key, nonce) = hybrid_message_key(
+            ss_kem.as_slice(),
+            ss_x.as_bytes(),
+            &header[33..],
+            &eph,
+            &bob.agree_pk,
+            &kem_pk(&bob),
+        )
+        .unwrap();
+        let padded = Aes256Gcm::new_from_slice(&key)
+            .unwrap()
+            .decrypt(
+                aes_gcm::Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &to_bob[HYBRID_HEADER_LEN..],
+                    aad: header,
+                },
+            )
+            .unwrap();
+
+        // ...and re-seals the body to Carol, bound or legacy.
+        for version in [ENVELOPE_VERSION_BOUND, ENVELOPE_VERSION_LEGACY] {
+            let forwarded = seal_padded_body(&padded, &carol.agree_pk, version);
+            let err = open_message(carol.clone(), forwarded).unwrap_err();
+            assert!(matches!(err, CoreError::SignatureInvalid), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn hybrid_seal_refuses_a_malformed_kem_key_rather_than_falling_back() {
+        let alice = generate_identity();
+        let bob = generate_identity();
+        let mut bad = kem_pk(&bob);
+        assert!(seal_message_hybrid(&alice, &bob.agree_pk, &bad[..100], b"x").is_err());
+        // Coefficients >= q fail FIPS 203's encapsulation-key check.
+        bad[..2].copy_from_slice(&[0xFF, 0xFF]);
+        assert!(seal_message_hybrid(&alice, &bob.agree_pk, &bad, b"x").is_err());
+    }
+
+    #[test]
+    fn inbox_key_open_path_refuses_a_hybrid_envelope() {
+        let alice = generate_identity();
+        let bob = generate_identity();
+        let sealed = seal_message_hybrid(&alice, &bob.agree_pk, &kem_pk(&bob), b"x").unwrap();
+        assert!(matches!(
+            open_sealed_with_agree_sk(&bob.agree_sk, &sealed),
+            Err(CoreError::Crypto(_))
+        ));
+    }
+
+    #[test]
+    fn ensure_kem_mints_once_and_keeps_an_existing_seed() {
+        let old = classical(&generate_identity());
+        let upgraded = crate::core_identity_ensure_kem(old.clone());
+        let seed = upgraded.kem_seed.clone().expect("minted");
+        assert_eq!(seed.len(), KEM_SEED_LEN);
+        assert_eq!(upgraded.agree_sk, old.agree_sk);
+        assert_eq!(
+            crate::core_identity_ensure_kem(upgraded.clone()).kem_seed,
+            Some(seed)
+        );
+        assert_eq!(kem_pk(&upgraded).len(), KEM_PUBLIC_KEY_LEN);
+        assert_eq!(crate::core_identity_kem_public_key(old), None);
     }
 
     /// A declared length near `u32::MAX` must be rejected, not wrap. On a

@@ -12,7 +12,12 @@ const MAGIC: &[u8; 7] = b"CMBAK1\0";
 const FORMAT_VERSION: u8 = 1;
 const LEGACY_INNER_VERSION: u8 = 1;
 const PREVIOUS_INNER_VERSION: u8 = 2;
-const INNER_VERSION: u8 = 3;
+const PREVIOUS_FOF_INNER_VERSION: u8 = 3;
+/// Inner version 4 is version 3 with an identity that may carry an ML-KEM
+/// seed ([`IDENTITY_WITH_KEM_LEN`] bytes). Bumped so a build that predates
+/// hybrid sealing refuses the file as "unsupported version" instead of
+/// misreading it as truncated.
+const INNER_VERSION: u8 = 4;
 const KDF_PBKDF2_HMAC_SHA256: u8 = 3;
 const KDF_PARAMS_LEN: usize = 16;
 const SALT_LEN: usize = 16;
@@ -20,6 +25,12 @@ const NONCE_LEN: usize = 12;
 const GCM_TAG_LEN: usize = 16;
 const HEADER_LEN: usize = MAGIC.len() + 1 + 1 + KDF_PARAMS_LEN + SALT_LEN + NONCE_LEN;
 const IDENTITY_LEN: usize = 16 + 32 + 32 + 32 + 32;
+/// A classical identity followed by its 64-byte ML-KEM-1024 seed.
+const IDENTITY_WITH_KEM_LEN: usize = IDENTITY_LEN + crate::crypto::KEM_SEED_LEN;
+
+fn is_identity_len(len: usize) -> bool {
+    len == IDENTITY_LEN || len == IDENTITY_WITH_KEM_LEN
+}
 pub const PBKDF2_DEFAULT_ITERATIONS: u32 = 600_000;
 const PBKDF2_MIN_ITERATIONS: u32 = 100_000;
 const PBKDF2_MAX_ITERATIONS: u32 = 1_200_000;
@@ -102,23 +113,37 @@ pub fn backup_passphrase_strength(passphrase: String) -> BackupPassphraseStrengt
     }
 }
 
+/// The fixed-layout identity encoding both shells persist and every `.cmbak`
+/// carries: `user_id(16) || sign_pk(32) || sign_sk(32) || agree_pk(32) ||
+/// agree_sk(32)`, followed by `kem_seed(64)` when the identity has an ML-KEM
+/// key. A seed of any other length is not written (the identity then encodes
+/// as classical, and [`crate::core_identity_ensure_kem`] mints a fresh one).
 #[uniffi::export]
 pub fn encode_identity_bytes(identity: Identity) -> Vec<u8> {
-    let mut out = Vec::with_capacity(IDENTITY_LEN);
+    let mut out = Vec::with_capacity(IDENTITY_WITH_KEM_LEN);
     out.extend_from_slice(&identity.user_id);
     out.extend_from_slice(&identity.sign_pk);
     out.extend_from_slice(&identity.sign_sk);
     out.extend_from_slice(&identity.agree_pk);
     out.extend_from_slice(&identity.agree_sk);
+    if let Some(seed) = identity
+        .kem_seed
+        .as_ref()
+        .filter(|seed| seed.len() == crate::crypto::KEM_SEED_LEN)
+    {
+        out.extend_from_slice(seed);
+    }
     out
 }
 
+/// Decode [`encode_identity_bytes`]: 144 bytes (an identity from before
+/// hybrid sealing, `kem_seed` `None`) or 208 bytes (with its ML-KEM seed).
 #[uniffi::export]
 pub fn decode_identity_bytes(bytes: Vec<u8>) -> Result<Identity, CoreBackupError> {
-    if bytes.len() != IDENTITY_LEN {
+    if !is_identity_len(bytes.len()) {
         return Err(CoreBackupError::InvalidPayload {
             reason: format!(
-                "expected {IDENTITY_LEN} identity bytes, got {}",
+                "expected {IDENTITY_LEN} or {IDENTITY_WITH_KEM_LEN} identity bytes, got {}",
                 bytes.len()
             ),
         });
@@ -129,6 +154,7 @@ pub fn decode_identity_bytes(bytes: Vec<u8>) -> Result<Identity, CoreBackupError
         sign_sk: bytes[48..80].to_vec(),
         agree_pk: bytes[80..112].to_vec(),
         agree_sk: bytes[112..144].to_vec(),
+        kem_seed: (bytes.len() == IDENTITY_WITH_KEM_LEN).then(|| bytes[IDENTITY_LEN..].to_vec()),
     })
 }
 
@@ -285,9 +311,9 @@ fn decode_header(file: &[u8]) -> Result<ParsedHeader<'_>, CoreBackupError> {
 }
 
 fn encode_inner(payload: &CoreBackupPayload) -> Result<Vec<u8>, CoreBackupError> {
-    if payload.identity.len() != IDENTITY_LEN {
+    if !is_identity_len(payload.identity.len()) {
         return Err(CoreBackupError::InvalidPayload {
-            reason: format!("identity must be {IDENTITY_LEN} bytes"),
+            reason: format!("identity must be {IDENTITY_LEN} or {IDENTITY_WITH_KEM_LEN} bytes"),
         });
     }
     let display_name = payload.display_name.as_deref().unwrap_or("").as_bytes();
@@ -331,6 +357,7 @@ fn decode_inner(bytes: &[u8]) -> Result<CoreBackupPayload, CoreBackupError> {
     let version = cursor.u8()?;
     if version != LEGACY_INNER_VERSION
         && version != PREVIOUS_INNER_VERSION
+        && version != PREVIOUS_FOF_INNER_VERSION
         && version != INNER_VERSION
     {
         return Err(CoreBackupError::UnsupportedVersion { version });
@@ -338,7 +365,14 @@ fn decode_inner(bytes: &[u8]) -> Result<CoreBackupPayload, CoreBackupError> {
     let src_version_code = cursor.i32()?;
     let created_at_ms = cursor.i64()?;
     let identity = cursor.bytes16()?.to_vec();
-    if identity.len() != IDENTITY_LEN {
+    // Only version 4 may carry the ML-KEM seed; an older file with a longer
+    // identity is corrupt, not new.
+    let identity_ok = if version == INNER_VERSION {
+        is_identity_len(identity.len())
+    } else {
+        identity.len() == IDENTITY_LEN
+    };
+    if !identity_ok {
         return Err(CoreBackupError::Truncated);
     }
     let sqlite = cursor.bytes32()?.to_vec();
@@ -367,7 +401,7 @@ fn decode_inner(bytes: &[u8]) -> Result<CoreBackupPayload, CoreBackupError> {
         1 => true,
         _ => return Err(CoreBackupError::Truncated),
     };
-    let friends_of_friends_enabled = if version == INNER_VERSION {
+    let friends_of_friends_enabled = if version >= PREVIOUS_FOF_INNER_VERSION {
         match cursor.u8()? {
             0 => false,
             1 => true,
@@ -532,7 +566,8 @@ mod tests {
         encoded.push(PREVIOUS_INNER_VERSION);
         encoded.extend_from_slice(&payload.src_version_code.to_be_bytes());
         encoded.extend_from_slice(&payload.created_at_ms.to_be_bytes());
-        write_bytes16(&mut encoded, &payload.identity);
+        // A version-2 file predates the ML-KEM seed: classical identity only.
+        write_bytes16(&mut encoded, &payload.identity[..IDENTITY_LEN]);
         write_bytes32(&mut encoded, &payload.sqlite);
         write_bytes16(
             &mut encoded,
@@ -620,6 +655,67 @@ mod tests {
         assert_eq!(backup_max_file_bytes(), 128 * 1024 * 1024);
         assert!(validate_backup_file_len(BACKUP_MAX_FILE_BYTES).is_ok());
         assert!(validate_backup_file_len(BACKUP_MAX_FILE_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn identity_bytes_carry_the_kem_seed_and_still_read_classical_ones() {
+        let identity = generate_identity();
+        let seed = identity
+            .kem_seed
+            .clone()
+            .expect("fresh identities have a seed");
+        let encoded = encode_identity_bytes(identity.clone());
+        assert_eq!(encoded.len(), IDENTITY_WITH_KEM_LEN);
+        assert_eq!(
+            decode_identity_bytes(encoded.clone()).unwrap().kem_seed,
+            Some(seed)
+        );
+
+        // What every install persisted before hybrid sealing: 144 bytes, no seed.
+        let classical = decode_identity_bytes(encoded[..IDENTITY_LEN].to_vec()).unwrap();
+        assert_eq!(classical.kem_seed, None);
+        assert_eq!(classical.agree_sk, identity.agree_sk);
+        assert_eq!(encode_identity_bytes(classical).len(), IDENTITY_LEN);
+
+        assert!(decode_identity_bytes(vec![0; IDENTITY_WITH_KEM_LEN - 1]).is_err());
+        assert!(decode_identity_bytes(vec![0; IDENTITY_WITH_KEM_LEN + 1]).is_err());
+    }
+
+    /// `.cmbak` restore must bring the ML-KEM seed back, or every contact who
+    /// already holds this person's KEM key would seal to a key nobody has.
+    #[test]
+    fn backup_restores_the_kem_seed() {
+        let identity = generate_identity();
+        let mut expected = payload();
+        expected.identity = encode_identity_bytes(identity.clone());
+        let file = seal_backup(
+            "correct horse battery staple".into(),
+            expected.clone(),
+            Some(PBKDF2_MIN_ITERATIONS),
+        )
+        .unwrap();
+        let restored = open_backup("correct horse battery staple".into(), file).unwrap();
+        let restored_identity = decode_identity_bytes(restored.identity).unwrap();
+        assert_eq!(restored_identity.kem_seed, identity.kem_seed);
+        assert_eq!(
+            crate::core_identity_kem_public_key(restored_identity),
+            crate::core_identity_kem_public_key(identity)
+        );
+    }
+
+    /// A pre-hybrid (version 3) file with a seed-length identity is corrupt:
+    /// only version 4 may carry the seed.
+    #[test]
+    fn only_the_current_inner_version_may_carry_a_kem_seed() {
+        let payload = payload();
+        let mut encoded = encode_inner(&payload).unwrap();
+        assert_eq!(encoded[0], INNER_VERSION);
+        assert!(decode_inner(&encoded).is_ok());
+        encoded[0] = PREVIOUS_FOF_INNER_VERSION;
+        assert!(matches!(
+            decode_inner(&encoded),
+            Err(CoreBackupError::Truncated)
+        ));
     }
 
     #[test]

@@ -2,6 +2,7 @@ use rusqlite::{params, OptionalExtension, Transaction};
 
 use crate::causal_order::causal_display_timestamp;
 use crate::device_link::activation::CoreLinkGatedAction;
+use crate::kem_key::seal_to_contact;
 use crate::outbound_retirement::{authored_expiry, backfill_rejoins_the_queue, retire_superseded};
 use crate::store::{
     outbound_message_dedupe_key, own_authoring_device_id, row_to_outbound, row_to_outgoing_receipt,
@@ -13,10 +14,10 @@ use crate::{
     default_expiry, encode_envelope_frame, encode_group_invite_content,
     encode_group_metadata_update, encode_message_body, encode_message_body_extended,
     encode_message_body_with_reply, encode_receipt_content, generate_msg_id, seal_group_message,
-    seal_message, Contact, CoreError, Group, GroupMetadataUpdate, Identity, MessageBody,
-    MessageStore, OutboundEnvelope, OutgoingReceiptEnvelope, ReceiptContent, StoredMessage,
-    DEFAULT_HOP_TTL, KIND_ATTACHMENT_MANIFEST, KIND_FRIEND_DIRECTORY, KIND_FRIEND_REQUEST,
-    KIND_GROUP_INVITE, KIND_GROUP_METADATA_UPDATE, KIND_INTRODUCED_FRIEND_REQUEST,
+    Contact, CoreError, Group, GroupMetadataUpdate, Identity, MessageBody, MessageStore,
+    OutboundEnvelope, OutgoingReceiptEnvelope, ReceiptContent, StoredMessage, DEFAULT_HOP_TTL,
+    KIND_ATTACHMENT_MANIFEST, KIND_FRIEND_DIRECTORY, KIND_FRIEND_REQUEST, KIND_GROUP_INVITE,
+    KIND_GROUP_METADATA_UPDATE, KIND_INTRODUCED_FRIEND_REQUEST, KIND_KEM_KEY,
     KIND_LAN_ENDPOINT_HINT, KIND_PROFILE_SYNC, KIND_REACTION, KIND_RECEIPT, KIND_RELAY_UPDATE,
     KIND_ROSTER_GOSSIP, KIND_TEXT, LEGACY_DEVICE_ID, RECEIPT_TYPE_DELIVERED, RECEIPT_TYPE_READ,
 };
@@ -95,6 +96,7 @@ impl MessageStore {
             sender_device_id: own_authoring_device_id(&tx)?,
         };
         let envelope = build_pairwise_envelope(
+            &tx,
             identity,
             &contact,
             &message,
@@ -240,6 +242,7 @@ impl MessageStore {
         }
         let msg_id = stable_backfill_msg_id(&tx, &message)?;
         let envelope = build_pairwise_envelope(
+            &tx,
             identity,
             &contact,
             &message,
@@ -417,6 +420,7 @@ impl MessageStore {
                 continue;
             }
             let envelope = build_pairwise_envelope(
+                &tx,
                 identity.clone(),
                 &member,
                 &message,
@@ -503,8 +507,8 @@ impl MessageStore {
             timestamp: timestamp_ms,
             hop_ttl: DEFAULT_HOP_TTL,
             expiry: default_expiry(timestamp_ms),
-            recipient_hint: compute_recipient_hint(contact.user_id, timestamp_ms),
-            sealed: seal_message(identity, contact.agree_pk, body)?,
+            recipient_hint: compute_recipient_hint(contact.user_id.clone(), timestamp_ms),
+            sealed: seal_to_contact(&tx, identity, &contact.user_id, contact.agree_pk, body)?,
         };
         tx.execute(
             "INSERT INTO outgoing_receipt_envelopes
@@ -635,7 +639,7 @@ impl MessageStore {
             hop_ttl: DEFAULT_HOP_TTL,
             expiry: default_expiry(timestamp_ms),
             recipient_hint: compute_recipient_hint(contact.user_id.clone(), timestamp_ms),
-            sealed: seal_message(identity, contact.agree_pk, body)?,
+            sealed: seal_to_contact(&tx, identity, &contact.user_id, contact.agree_pk, body)?,
         };
         tx.execute(
             "INSERT INTO outgoing_receipt_envelopes
@@ -766,7 +770,7 @@ impl MessageStore {
             hop_ttl: DEFAULT_HOP_TTL,
             expiry: default_expiry(timestamp_ms),
             recipient_hint: compute_recipient_hint(author.user_id.clone(), timestamp_ms),
-            sealed: seal_message(identity, author.agree_pk, body)?,
+            sealed: seal_to_contact(&tx, identity, &author.user_id, author.agree_pk, body)?,
         };
         tx.execute(
             "INSERT INTO outgoing_receipt_envelopes
@@ -886,6 +890,7 @@ fn causal_timestamp_for_chat(
 /// persisted id and the flat [`default_expiry`]. Making them parameters keeps
 /// that difference visible at the call site instead of hidden behind a flag.
 fn build_pairwise_envelope(
+    conn: &rusqlite::Connection,
     identity: Identity,
     contact: &Contact,
     message: &StoredMessage,
@@ -906,7 +911,13 @@ fn build_pairwise_envelope(
         hop_ttl: DEFAULT_HOP_TTL,
         expiry,
         recipient_hint: compute_recipient_hint(contact.user_id.clone(), routing_timestamp_ms),
-        sealed: seal_message(identity, contact.agree_pk.clone(), body)?,
+        sealed: seal_to_contact(
+            conn,
+            identity,
+            &contact.user_id,
+            contact.agree_pk.clone(),
+            body,
+        )?,
     })
 }
 
@@ -1195,6 +1206,7 @@ fn is_pairwise_kind(kind: u8) -> bool {
             | KIND_LAN_ENDPOINT_HINT
             | KIND_RELAY_UPDATE
             | KIND_ROSTER_GOSSIP
+            | KIND_KEM_KEY
             | KIND_ATTACHMENT_MANIFEST
             | KIND_REACTION
     )

@@ -117,9 +117,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::store::store_err;
 use crate::{
-    CoreError, OutboundEnvelope, DEFAULT_EXPIRY_MS, KIND_FRIEND_DIRECTORY, KIND_LAN_ENDPOINT_HINT,
-    KIND_PROFILE_SYNC, KIND_RELAY_UPDATE, KIND_ROSTER_GOSSIP, KIND_SYNC_DIGEST,
-    RECEIPT_TYPE_DELIVERED,
+    CoreError, OutboundEnvelope, DEFAULT_EXPIRY_MS, KIND_FRIEND_DIRECTORY, KIND_KEM_KEY,
+    KIND_LAN_ENDPOINT_HINT, KIND_PROFILE_SYNC, KIND_RELAY_UPDATE, KIND_ROSTER_GOSSIP,
+    KIND_SYNC_DIGEST, RECEIPT_TYPE_DELIVERED,
 };
 
 /// How long a queued LAN endpoint hint stays deliverable.
@@ -244,6 +244,10 @@ pub fn authored_delivery_lifetime_ms(kind: u8) -> i64 {
 ///   a contact is ashore, and the queue would otherwise hold three rosters of
 ///   which exactly one can be believed. Only the newest can change anything, so
 ///   only the newest is kept.
+/// * **`KIND_KEM_KEY` (22).** `apply_contact_kem_key` ignores a notice at or
+///   below the epoch it already applied, and the newest notice carries the
+///   current key and the current "send me yours" flag. An older queued notice
+///   can only restate or regress, so only the newest is kept.
 ///
 /// Everything else is false, and two exclusions are worth naming because they
 /// look superficially similar:
@@ -279,6 +283,7 @@ pub fn supersedes_queued_generations(kind: u8) -> bool {
             | KIND_RELAY_UPDATE
             | KIND_SYNC_DIGEST
             | KIND_ROSTER_GOSSIP
+            | KIND_KEM_KEY
     )
 }
 
@@ -822,6 +827,11 @@ mod tests {
                 DEFAULT_EXPIRY_MS,
                 "the contact who most needs it is the one out of reach longest",
             ),
+            (
+                KIND_KEM_KEY,
+                DEFAULT_EXPIRY_MS,
+                "until it lands, that contact's mail stays classical",
+            ),
         ];
         for (kind, expected, why) in table {
             assert_eq!(
@@ -923,6 +933,11 @@ mod tests {
                 KIND_ROSTER_GOSSIP,
                 true,
                 "DL-1 discards every roster below the newest",
+            ),
+            (
+                KIND_KEM_KEY,
+                true,
+                "kem_epoch guard; newest key and flag win",
             ),
         ];
         for (kind, expected, why) in table {

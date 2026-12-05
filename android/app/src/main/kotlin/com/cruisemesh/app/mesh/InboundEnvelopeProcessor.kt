@@ -59,6 +59,7 @@ import uniffi.cruisemesh_core.decodeFriendDirectoryContent
 import uniffi.cruisemesh_core.decodeGroupInviteContent
 import uniffi.cruisemesh_core.decodeGroupMetadataUpdate
 import uniffi.cruisemesh_core.decodeIntroducedFriendRequest
+import uniffi.cruisemesh_core.decodeKemKeyContent
 import uniffi.cruisemesh_core.decodeLanEndpointContent
 import uniffi.cruisemesh_core.decodeProfileSyncContent
 import uniffi.cruisemesh_core.decodeReceiptContent
@@ -1071,6 +1072,12 @@ internal class InboundEnvelopeProcessor(
                 identity,
                 extendedBody.senderDeviceId,
             )
+            KIND_KEM_KEY -> handleIncomingKemKey(
+                address,
+                opened.senderUserId,
+                body,
+                identity,
+            )
             else -> Log.i(TAG, "Dropping envelope from $address: unhandled kind=${body.kind}")
         }
         return PairwiseDeliveryResult(body.kind, opened.senderUserId, body.lamport, true)
@@ -1758,6 +1765,55 @@ internal class InboundEnvelopeProcessor(
             // mailbox; a sync pass re-resolves and re-posts to the new one.
             RelaySyncEvents.requestSync()
             ChatEvents.notifyChatChanged(senderUserId)
+        }
+        acknowledgeHiddenMessage(address, senderUserId, identity, contact)
+    }
+
+    /**
+     * Hybrid post-quantum sealing: a contact's ML-KEM-1024 public key.
+     *
+     * Shaped like [handleIncomingRelayUpdate]: the hidden row goes in first so
+     * the sender's DELIVERED watermark advances, then core applies it (newest
+     * signed epoch wins, scoped to the sealing sender). From then on core seals
+     * every 1:1 envelope to this contact as hybrid. When the notice asks for our
+     * key in return, core has already queued us to answer; send it now.
+     */
+    private fun handleIncomingKemKey(
+        address: ArrivalAddress,
+        senderUserId: ByteArray,
+        body: MessageBody,
+        identity: Identity,
+    ) {
+        val contact = store.getContact(senderUserId) ?: run {
+            Log.i(TAG, "Dropping key notice from $address: sender is not a contact")
+            return
+        }
+        val content = try {
+            decodeKemKeyContent(body.content)
+        } catch (e: CoreException) {
+            Log.w(TAG, "Dropping key notice from $address: failed to decode (${e.message})")
+            return
+        }
+        val inserted = store.insertMessage(
+            StoredMessage(
+                chatId = senderUserId,
+                senderUserId = senderUserId,
+                lamport = body.lamport,
+                timestamp = body.timestamp,
+                kind = KIND_KEM_KEY,
+                payload = body.content,
+                senderDeviceId = coreLegacyDeviceId(),
+            ),
+        )
+        if (!inserted) return
+
+        try {
+            store.applyContactKemKey(senderUserId, content, body.timestamp, System.currentTimeMillis())
+        } catch (e: CoreException) {
+            Log.w(TAG, "Rejecting key notice from $address: ${e.message}")
+        }
+        if (content.wantsYours) {
+            KemKeySender.announceIfOwed(store, identity)
         }
         acknowledgeHiddenMessage(address, senderUserId, identity, contact)
     }

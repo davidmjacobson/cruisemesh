@@ -456,6 +456,18 @@ pub const KIND_SYNC_DIGEST: u8 = 20;
 /// a peer the once-per-session bound on this kind alone.
 pub const KIND_ROSTER_GOSSIP: u8 = 21;
 
+/// The sender's ML-KEM-1024 public key ([`crate::KemKeyContent`]), sealed
+/// pairwise to one contact so they can seal hybrid post-quantum (version-3)
+/// envelopes back. Carried in-band rather than on the friend card because the
+/// 1568-byte key would roughly triple the card's QR code. Hidden from chat
+/// history; newest signed epoch wins, scoped to the sealing sender. See
+/// `kem_key.rs`.
+///
+/// Like kind 21 it takes the next free value and its own capability bit,
+/// [`CAP_HYBRID_SEAL`], for the spray-bounding reason T23 established: a build
+/// that predates kind 22 stores no row for it.
+pub const KIND_KEM_KEY: u8 = 22;
+
 /// `ReceiptContent.receipt_type` value: recipient's device decrypted and
 /// stored the message (the ✓✓ tick, DESIGN.md §7.2).
 pub const RECEIPT_TYPE_DELIVERED: u8 = 1;
@@ -556,6 +568,12 @@ pub const CAP_ROSTER_GOSSIP: u32 = 1 << 3;
 /// watermark to advance. [`hidden_ack_capability`] therefore never names it.
 pub const CAP_OWN_ROSTER_NOTICE: u32 = 1 << 4;
 
+/// Capability bit: this client understands [`KIND_KEM_KEY`], stores a row for
+/// it (so its DELIVERED watermark advances past it), and opens hybrid
+/// version-3 envelopes. Its own bit for the reason every bit above has one: a
+/// build advertising only the older bits truthfully does not know kind 22.
+pub const CAP_HYBRID_SEAL: u32 = 1 << 5;
+
 /// The capability bits this build advertises in HELLO2. Both shells call
 /// this instead of hardcoding bits so they can never disagree with core.
 #[uniffi::export]
@@ -565,6 +583,7 @@ pub fn core_own_capabilities() -> u32 {
         | CAP_MULTI_DEVICE
         | CAP_ROSTER_GOSSIP
         | CAP_OWN_ROSTER_NOTICE
+        | CAP_HYBRID_SEAL
 }
 
 /// The sideband kinds that ride `outbound_envelopes` with a `msg_id = NULL`
@@ -585,13 +604,17 @@ pub fn core_own_capabilities() -> u32 {
 /// is re-offered on every link session until that contact's watermark moves
 /// past it. Bounding it is what keeps telling a friend about a new device from
 /// costing a re-spray on every digest for the envelope's full seven days.
-pub const HIDDEN_SPRAY_KINDS: [u8; 6] = [
+///
+/// [`KIND_KEM_KEY`] is present for the same reason as kind 21: it is announced
+/// to every contact, and a contact on an older build never acks it.
+pub const HIDDEN_SPRAY_KINDS: [u8; 7] = [
     KIND_FRIEND_REQUEST,
     KIND_PROFILE_SYNC,
     KIND_FRIEND_DIRECTORY,
     KIND_INTRODUCED_FRIEND_REQUEST,
     KIND_RELAY_UPDATE,
     KIND_ROSTER_GOSSIP,
+    KIND_KEM_KEY,
 ];
 
 #[uniffi::export]
@@ -619,6 +642,7 @@ pub fn hidden_ack_capability(kind: u8) -> Option<u32> {
     match kind {
         KIND_RELAY_UPDATE => Some(CAP_RELAY_UPDATE),
         KIND_ROSTER_GOSSIP => Some(CAP_ROSTER_GOSSIP),
+        KIND_KEM_KEY => Some(CAP_HYBRID_SEAL),
         KIND_FRIEND_REQUEST
         | KIND_PROFILE_SYNC
         | KIND_FRIEND_DIRECTORY
@@ -1265,6 +1289,10 @@ fn validate_message_body_fields(
         // `core_roster_accept`'s alone — this only says it is a roster.
         KIND_ROSTER_GOSSIP => {
             crate::core_decode_roster(content.to_vec())?;
+        }
+        // A key notice is exactly one well-formed ML-KEM-1024 key.
+        KIND_KEM_KEY => {
+            crate::decode_kem_key_content(content.to_vec())?;
         }
         _ => {}
     }

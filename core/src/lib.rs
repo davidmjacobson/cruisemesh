@@ -20,6 +20,7 @@ mod gossip;
 mod groups;
 mod identity;
 mod json_fault;
+mod kem_key;
 mod lan_session;
 mod lan_util;
 mod late_arrival;
@@ -95,7 +96,9 @@ pub use content::{
     encode_attachment_payload, encode_reaction_payload, AttachmentMediaType, CoreAttachmentPayload,
     CoreMessageTarget, CoreReactionPayload,
 };
-pub use crypto::{open_message, seal_message, OpenedMessage};
+pub use crypto::{
+    open_message, seal_message, OpenedMessage, KEM_CIPHERTEXT_LEN, KEM_PUBLIC_KEY_LEN, KEM_SEED_LEN,
+};
 pub use deep_link::{deep_link_route, DeepLinkRoute};
 pub use device_link::activation::{
     core_link_activation_ack, core_link_activation_gate, core_link_device_offer,
@@ -160,10 +163,11 @@ pub use groups::{
     GroupMetadataUpdate,
 };
 pub use identity::{
-    create_shared_friend_card, fingerprint_words, format_user_id, friend_card_match,
-    friend_card_user_id, generate_identity, make_friend_card, make_friend_link,
-    make_shared_contact_code, make_shared_friend_request_payload, parse_friend_card,
-    parse_friend_import, parse_friend_request_content, parse_friend_text, shared_card_expired,
+    core_identity_ensure_kem, core_identity_kem_public_key, create_shared_friend_card,
+    fingerprint_words, format_user_id, friend_card_match, friend_card_user_id, generate_identity,
+    make_friend_card, make_friend_link, make_shared_contact_code,
+    make_shared_friend_request_payload, parse_friend_card, parse_friend_import,
+    parse_friend_request_content, parse_friend_text, shared_card_expired,
     verify_shared_friend_card, CoreError, FriendCard, FriendCardMatch, FriendImport,
     FriendRequestContent, Identity, SharedFriendCard,
 };
@@ -211,19 +215,23 @@ pub use protocol::{
     verify_introduction_ticket, ExtendedMessageBody, Frame, FriendDirectoryContent,
     FriendDirectoryEntry, IntroducedFriendRequest, IntroductionTicket, LanEndpointContent,
     MessageBody, ProfileSyncContent, ReceiptContent, RelayUpdateContent, SuggestedFriendCard,
-    CAP_ACKS_HIDDEN_KINDS, CAP_MULTI_DEVICE, CAP_OWN_ROSTER_NOTICE, CAP_RELAY_UPDATE,
-    CAP_ROSTER_GOSSIP, DEFAULT_EXPIRY_MS, DEFAULT_HOP_TTL, GROUP_ID_LEN, HIDDEN_SPRAY_KINDS,
-    KIND_ATTACHMENT_CHUNK, KIND_ATTACHMENT_MANIFEST, KIND_FRIEND_DIRECTORY, KIND_FRIEND_REQUEST,
-    KIND_GROUP_INVITE, KIND_GROUP_METADATA_UPDATE, KIND_INTRODUCED_FRIEND_REQUEST,
-    KIND_LAN_ENDPOINT_HINT, KIND_PROFILE_SYNC, KIND_REACTION, KIND_RECEIPT, KIND_RELAY_UPDATE,
-    KIND_ROSTER_GOSSIP, KIND_SYNC_CONTACTS, KIND_SYNC_DIGEST, KIND_SYNC_GROUPS, KIND_SYNC_HISTORY,
-    KIND_SYNC_OWN_ROSTER, KIND_SYNC_SETTINGS, KIND_SYNC_WATERMARK, KIND_TEXT, MS_PER_DAY,
-    RECEIPT_TYPE_DELIVERED, RECEIPT_TYPE_READ,
+    CAP_ACKS_HIDDEN_KINDS, CAP_HYBRID_SEAL, CAP_MULTI_DEVICE, CAP_OWN_ROSTER_NOTICE,
+    CAP_RELAY_UPDATE, CAP_ROSTER_GOSSIP, DEFAULT_EXPIRY_MS, DEFAULT_HOP_TTL, GROUP_ID_LEN,
+    HIDDEN_SPRAY_KINDS, KIND_ATTACHMENT_CHUNK, KIND_ATTACHMENT_MANIFEST, KIND_FRIEND_DIRECTORY,
+    KIND_FRIEND_REQUEST, KIND_GROUP_INVITE, KIND_GROUP_METADATA_UPDATE,
+    KIND_INTRODUCED_FRIEND_REQUEST, KIND_KEM_KEY, KIND_LAN_ENDPOINT_HINT, KIND_PROFILE_SYNC,
+    KIND_REACTION, KIND_RECEIPT, KIND_RELAY_UPDATE, KIND_ROSTER_GOSSIP, KIND_SYNC_CONTACTS,
+    KIND_SYNC_DIGEST, KIND_SYNC_GROUPS, KIND_SYNC_HISTORY, KIND_SYNC_OWN_ROSTER,
+    KIND_SYNC_SETTINGS, KIND_SYNC_WATERMARK, KIND_TEXT, MS_PER_DAY, RECEIPT_TYPE_DELIVERED,
+    RECEIPT_TYPE_READ,
 };
 // Plain Rust, deliberately not `#[uniffi::export]` beyond the store methods
 // below: no shell composes an event. Core decision points emit them and the
 // store persists them, so redaction stays a property of the type rather than
 // of every call site that might one day cross the boundary.
+pub use kem_key::{
+    decode_kem_key_content, encode_kem_key_content, KemKeyAnnouncement, KemKeyContent,
+};
 pub use protocol_event::{
     is_known_invariant, protocol_event_codes, redaction_defect, replay, validate, ProtocolEvent,
     ProtocolEventArchive, ProtocolEventCode, ProtocolEventDefect, ProtocolEventHeader,

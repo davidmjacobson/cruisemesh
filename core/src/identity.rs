@@ -99,10 +99,14 @@ const MAX_DISPLAY_NAME_BYTES: usize = 128;
 const MAX_RELAY_URL_BYTES: usize = 2 * 1024;
 const MAX_RELAY_TOKEN_BYTES: usize = 1024;
 
-/// A locally generated identity: both keypairs, private material included.
+/// A locally generated identity: its keypairs, private material included.
 ///
-/// The app is responsible for persisting `sign_sk` / `agree_sk` securely
-/// (e.g. Android Keystore-backed storage); the core does not persist anything.
+/// The app is responsible for persisting `sign_sk` / `agree_sk` / `kem_seed`
+/// securely (e.g. Android Keystore-backed storage); the core does not persist
+/// anything. Shells persist the whole record through
+/// [`crate::encode_identity_bytes`], which carries the ML-KEM seed when one is
+/// present, so the seed lives wherever the X25519 secret lives and rides every
+/// `.cmbak` backup with it.
 #[derive(uniffi::Record, Clone)]
 pub struct Identity {
     pub user_id: Vec<u8>,
@@ -110,6 +114,45 @@ pub struct Identity {
     pub sign_sk: Vec<u8>,
     pub agree_pk: Vec<u8>,
     pub agree_sk: Vec<u8>,
+    /// The 64-byte ML-KEM-1024 seed (`d || z`, FIPS 203) behind this
+    /// identity's post-quantum key, used to open hybrid (version-3)
+    /// envelopes. `None` on an identity minted before hybrid sealing existed
+    /// and on a throwaway per-device identity; a shell upgrades the stored
+    /// person identity with [`core_identity_ensure_kem`] when it loads it.
+    #[uniffi(default = None)]
+    pub kem_seed: Option<Vec<u8>>,
+}
+
+/// Return `identity` with an ML-KEM-1024 seed, minting a fresh random one if
+/// it has none. Shells call this on the identity they load at start and
+/// persist the result when the seed was just minted (the returned record then
+/// differs from the stored one). Idempotent for an identity that already has
+/// a seed.
+///
+/// The seed is independent randomness, deliberately *not* derived from the
+/// X25519 or Ed25519 secrets: an attacker who can recover those from their
+/// public keys (the quantum threat this key exists for) would otherwise
+/// recover the ML-KEM key with them.
+#[uniffi::export]
+pub fn core_identity_ensure_kem(mut identity: Identity) -> Identity {
+    let valid = identity
+        .kem_seed
+        .as_ref()
+        .is_some_and(|seed| seed.len() == crate::crypto::KEM_SEED_LEN);
+    if !valid {
+        identity.kem_seed = Some(crate::crypto::generate_kem_seed());
+    }
+    identity
+}
+
+/// This identity's ML-KEM-1024 public key (1568 bytes), or `None` when it has
+/// no seed yet.
+#[uniffi::export]
+pub fn core_identity_kem_public_key(identity: Identity) -> Option<Vec<u8>> {
+    identity
+        .kem_seed
+        .as_deref()
+        .and_then(|seed| crate::crypto::kem_public_key_from_seed(seed).ok())
 }
 
 /// The public, shareable half of an identity — what a QR code / friend-request
@@ -192,6 +235,7 @@ pub fn generate_identity() -> Identity {
         sign_sk: signing_key.to_bytes().to_vec(),
         agree_pk: agree_pk.as_bytes().to_vec(),
         agree_sk: agree_sk.to_bytes().to_vec(),
+        kem_seed: Some(crate::crypto::generate_kem_seed()),
     }
 }
 
@@ -1785,6 +1829,7 @@ mod tests {
             sign_sk: vec![0; 32],
             agree_pk: vec![0x22; 32],
             agree_sk: vec![0; 32],
+            kem_seed: None,
         };
         let json = make_friend_card(
             "Dave".to_string(),

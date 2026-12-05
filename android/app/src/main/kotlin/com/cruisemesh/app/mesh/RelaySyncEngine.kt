@@ -572,6 +572,7 @@ internal class RelaySyncEngine(
         // at the moment they change something; this is the repair pass that
         // catches a contact added since, or a copy that expired unread.
         RosterGossipSender.announceIfOwed(store, identity)
+        KemKeySender.announceIfOwed(store, identity)
         // Taken *before* the uploads, because that is the moment core plans
         // from: `CoreRelayPassPlan.contacts` is built once at the top of a
         // pass, while both breakers this reads are advanced by the loops below
@@ -778,6 +779,7 @@ internal class RelaySyncEngine(
         // at the moment they change something; this is the repair pass that
         // catches a contact added since, or a copy that expired unread.
         RosterGossipSender.announceIfOwed(store, identity)
+        KemKeySender.announceIfOwed(store, identity)
 
         val network = relayBindTarget()
         val plan = CoreRelayPassPlan(

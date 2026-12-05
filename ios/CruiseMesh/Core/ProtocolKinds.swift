@@ -17,6 +17,10 @@ enum ProtocolKind {
     /// leg): a person's own device list, sealed pairwise to one contact. Mirrors
     /// core's `KIND_ROSTER_GOSSIP` and Android's `KIND_ROSTER_GOSSIP`.
     static let rosterGossip: UInt8 = 21
+
+    /// Hybrid post-quantum sealing: a contact's ML-KEM-1024 public key, sealed
+    /// pairwise. Mirrors core's `KIND_KEM_KEY` and Android's `KIND_KEM_KEY`.
+    static let kemKey: UInt8 = 22
 }
 
 enum ReceiptType {

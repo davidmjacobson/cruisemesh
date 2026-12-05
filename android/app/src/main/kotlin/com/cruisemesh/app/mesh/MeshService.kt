@@ -974,6 +974,11 @@ class MeshService : Service() {
             runCatching {
                 RosterGossipSender.announceIfOwed(AppStore.get(applicationContext), signedInAs)
             }.onFailure { Log.w(TAG, "could not announce this device list on mesh start", it) }
+            // Hybrid post-quantum sealing: tell contacts this identity's ML-KEM
+            // key, on the same offline-capable footing as the roster above.
+            runCatching {
+                KemKeySender.announceIfOwed(AppStore.get(applicationContext), signedInAs)
+            }.onFailure { Log.w(TAG, "could not announce the post-quantum key on mesh start", it) }
         }
         refreshRuntimeState()
         refreshForegroundNotification()
