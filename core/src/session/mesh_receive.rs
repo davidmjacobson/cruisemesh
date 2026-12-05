@@ -1103,6 +1103,22 @@ impl MessageStore {
                 // they will otherwise keep re-offering for seven days.
                 let _ = self.apply_contact_roster(roster);
             }
+            // Hybrid post-quantum sealing: a contact's ML-KEM key notice.
+            // Persisted like every hidden kind so the DELIVERED watermark moves
+            // past it, then applied best-effort: a stale or future-stamped
+            // epoch is a recorded no-op, not a failure.
+            crate::KIND_KEM_KEY if pairwise => {
+                let content = crate::decode_kem_key_content(body.content.clone())
+                    .map_err(|_| DeliveryFailure::Malformed(Some(body.kind)))?;
+                self.persist_inbound(&sender_user_id, &body, &commit, arrival)?;
+                delivery.persisted = true;
+                let _ = self.apply_contact_kem_key(
+                    sender_user_id.clone(),
+                    content,
+                    body.timestamp,
+                    now_ms,
+                );
+            }
             KIND_PROFILE_SYNC if pairwise => {
                 let content = decode_profile_sync_content(body.content.clone())
                     .map_err(|_| DeliveryFailure::Malformed(Some(body.kind)))?;
@@ -2966,6 +2982,50 @@ mod delivery_tests {
             .unwrap()
             .relay_url
             .is_none());
+    }
+
+    /// Hybrid post-quantum sealing through the shared delivery path (the one
+    /// the desktop helper uses): a contact's key notice is persisted, applied
+    /// to that contact only, and every 1:1 envelope to them is hybrid after.
+    #[test]
+    fn a_kem_key_notice_is_applied_to_its_sender_and_turns_on_hybrid_sealing() {
+        let store = store();
+        let me = generate_identity();
+        let sender = generate_identity();
+        store.upsert_contact(contact(&sender, "Sender")).unwrap();
+        let content = crate::encode_kem_key_content(crate::KemKeyContent {
+            kem_pk: crate::core_identity_kem_public_key(sender.clone()).unwrap(),
+            wants_yours: false,
+        })
+        .unwrap();
+
+        let delivery = deliver_pairwise(
+            &store,
+            &me,
+            &sender,
+            body(crate::KIND_KEM_KEY, sender.user_id.clone(), content),
+        );
+
+        assert_eq!(delivery.verdict, CoreDeliveryVerdict::Applied);
+        assert!(delivery.persisted);
+        assert_eq!(
+            store
+                .contact_kem_public_key(sender.user_id.clone())
+                .unwrap(),
+            crate::core_identity_kem_public_key(sender.clone())
+        );
+        let authored = store
+            .author_pairwise_message(
+                me.clone(),
+                contact(&sender, "Sender"),
+                crate::KIND_TEXT,
+                b"after".to_vec(),
+                None,
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(authored.envelope.sealed[0], 3);
+        assert!(crate::open_message(sender, authored.envelope.sealed).is_ok());
     }
 
     #[test]

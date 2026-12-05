@@ -792,6 +792,9 @@ final class MeshController: ObservableObject, @unchecked Sendable {
         // Android's `MeshService.startMeshRoles`.
         if let identity {
             RosterGossipSender.announceIfOwed(store: store, identity: identity)
+            // Hybrid post-quantum sealing: tell contacts this identity's
+            // ML-KEM key, on the same offline-capable footing.
+            KemKeySender.announceIfOwed(store: store, identity: identity)
         }
     }
 
@@ -2790,6 +2793,13 @@ final class MeshController: ObservableObject, @unchecked Sendable {
                 identity: identity,
                 senderDeviceId: extendedBody.senderDeviceId
             )
+        case ProtocolKind.kemKey:
+            try handleIncomingKemKey(
+                sourceAddress: sourceAddress,
+                senderUserId: opened.senderUserId,
+                body: body,
+                identity: identity
+            )
         case ProtocolKind.groupInvite:
             try handleIncomingGroupInvite(
                 sourceLabel: sourceLabel,
@@ -3641,6 +3651,50 @@ final class MeshController: ObservableObject, @unchecked Sendable {
             // mailbox; a sync pass re-resolves and re-posts to the new one.
             RelaySyncEvents.requestSync()
             ChatEvents.notifyChatChanged(senderUserId)
+        }
+        acknowledgeHiddenMessage(
+            sourceAddress: sourceAddress,
+            senderUserId: senderUserId,
+            identity: identity,
+            contact: contact
+        )
+    }
+
+    /// Hybrid post-quantum sealing: a contact's ML-KEM-1024 public key.
+    ///
+    /// Shaped like `handleIncomingRelayUpdate`: the hidden row goes in first so
+    /// the sender's DELIVERED watermark advances, then core applies it (newest
+    /// signed epoch wins, scoped to the sealing sender). From then on core seals
+    /// every 1:1 envelope to this contact as hybrid. When the notice asks for
+    /// our key in return, core has already queued us to answer; send it now.
+    /// Mirrors Android's `handleIncomingKemKey`.
+    private func handleIncomingKemKey(
+        sourceAddress: String?,
+        senderUserId: Data,
+        body: MessageBody,
+        identity: Identity
+    ) throws {
+        guard let contact = try? store.getContact(userId: senderUserId),
+              let content = try? decodeKemKeyContent(bytes: body.content) else { return }
+        let inserted = try store.insertMessage(message: StoredMessage(
+            chatId: senderUserId,
+            senderUserId: senderUserId,
+            lamport: body.lamport,
+            timestamp: body.timestamp,
+            kind: ProtocolKind.kemKey,
+            payload: body.content,
+            senderDeviceId: coreLegacyDeviceId()
+        ))
+        guard inserted else { return }
+
+        _ = try? store.applyContactKemKey(
+            senderUserId: senderUserId,
+            content: content,
+            epochMs: body.timestamp,
+            nowMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        if content.wantsYours {
+            KemKeySender.announceIfOwed(store: store, identity: identity)
         }
         acknowledgeHiddenMessage(
             sourceAddress: sourceAddress,
@@ -4906,6 +4960,7 @@ final class MeshController: ObservableObject, @unchecked Sendable {
         // contact added since, or a copy that expired unread. Mirrors Android's
         // `RelaySyncEngine`.
         RosterGossipSender.announceIfOwed(store: store, identity: identity)
+        KemKeySender.announceIfOwed(store: store, identity: identity)
         onMain { MeshRuntimeStatus.shared.markSyncingViaRelay() }
         Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }

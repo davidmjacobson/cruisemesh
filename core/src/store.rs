@@ -1184,6 +1184,14 @@ impl MessageStore {
             .map_err(store_err)?;
         // DL-3's per-contact ledger of which roster head each contact has been
         // told about.
+        conn.execute_batch(crate::kem_key::KEM_KEY_SCHEMA_SQL)
+            .map_err(store_err)?;
+        // Hybrid post-quantum sealing: the contact's announced ML-KEM-1024
+        // public key and the signed epoch it was announced at (`kem_key.rs`).
+        // Deliberately not on `Contact`: no friend card carries it and no
+        // upsert may clear it.
+        ensure_contact_column(&conn, "kem_pk", "BLOB")?;
+        ensure_contact_column(&conn, "kem_epoch", "INTEGER NOT NULL DEFAULT 0")?;
         conn.execute_batch(crate::roster_gossip::ROSTER_GOSSIP_SCHEMA_SQL)
             .map_err(store_err)?;
         // A roster describes a contact, so it has no business outliving one,
@@ -1192,6 +1200,7 @@ impl MessageStore {
         crate::roster_store::sweep_orphaned_persons(&conn)?;
         crate::contact_safety::sweep_orphaned_persons(&conn)?;
         crate::roster_gossip::sweep_orphaned_persons(&conn)?;
+        crate::kem_key::sweep_orphaned_persons(&conn)?;
         migrate_delivery_metrics_schema(&conn)?;
         ensure_contact_column(&conn, "relay_token", "TEXT")?;
         ensure_contact_column(&conn, "avatar", "BLOB")?;
@@ -6032,6 +6041,8 @@ impl MessageStore {
         // (DL-3): a person who is re-friended later holds nothing, so assuming
         // they still remember would leave them permanently un-gossiped.
         crate::roster_gossip::forget_person(&tx, &user_id)?;
+        // Same for our ML-KEM key: a re-friended person is told it afresh.
+        crate::kem_key::forget_person(&tx, &user_id)?;
         tx.commit().map_err(store_err)?;
         Ok(removed > 0)
     }

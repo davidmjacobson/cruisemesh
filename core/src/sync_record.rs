@@ -515,6 +515,7 @@ pub fn core_device_sync_identity(device: DeviceKeypair) -> Identity {
         sign_sk: device.sign_sk,
         agree_pk: device.agree_pk,
         agree_sk: device.agree_sk,
+        kem_seed: None,
     }
 }
 
@@ -1787,6 +1788,7 @@ mod tests {
             sign_sk: ROOT_SK.to_vec(),
             agree_pk: agree_pk_of(&ROOT_AGREE_SK),
             agree_sk: ROOT_AGREE_SK.to_vec(),
+            kem_seed: None,
         }
     }
 
@@ -1797,6 +1799,7 @@ mod tests {
             sign_sk: CONTACT_SK.to_vec(),
             agree_pk: agree_pk_of(&CONTACT_AGREE_SK),
             agree_sk: CONTACT_AGREE_SK.to_vec(),
+            kem_seed: None,
         }
     }
 

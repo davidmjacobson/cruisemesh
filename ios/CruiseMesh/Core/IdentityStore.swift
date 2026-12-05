@@ -9,7 +9,24 @@ enum IdentityStore {
         "device-identity" + (UITestConfiguration.identityAccountSuffix ?? "")
     }
 
+    private static let lock = NSLock()
+
+    /// Load the stored identity, upgrading it with an ML-KEM-1024 seed (hybrid
+    /// post-quantum sealing) the first time a build that knows about the seed
+    /// loads an identity saved without one. Locked so two callers racing at
+    /// start mint one seed between them: the key announced to contacts must be
+    /// the key that stays in the Keychain. Mirrors Android's `IdentityStore`.
     static func load() -> Identity? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let stored = loadStored() else { return nil }
+        if stored.kemSeed != nil { return stored }
+        let upgraded = coreIdentityEnsureKem(identity: stored)
+        saveUnlocked(upgraded)
+        return upgraded
+    }
+
+    private static func loadStored() -> Identity? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -24,6 +41,12 @@ enum IdentityStore {
     }
 
     static func save(_ identity: Identity) {
+        lock.lock()
+        defer { lock.unlock() }
+        saveUnlocked(identity)
+    }
+
+    private static func saveUnlocked(_ identity: Identity) {
         let data = encodeIdentity(identity)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -39,8 +62,11 @@ enum IdentityStore {
 
     static func loadOrCreate() -> Identity {
         if let existing = load() { return existing }
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = loadStored() { return existing }
         let identity = generateIdentity()
-        save(identity)
+        saveUnlocked(identity)
         return identity
     }
 

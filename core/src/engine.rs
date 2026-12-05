@@ -12,9 +12,9 @@ use crate::{
     compute_recipient_hint, encode_envelope_frame, fanout_msg_id, CarriedEnvelope,
     CoreCarriedCursor, CoreError, MessageOrigin, MessageStore, OutboundEnvelope,
     OutgoingReceiptEnvelope, KIND_ATTACHMENT_MANIFEST, KIND_FRIEND_DIRECTORY, KIND_FRIEND_REQUEST,
-    KIND_GROUP_INVITE, KIND_INTRODUCED_FRIEND_REQUEST, KIND_LAN_ENDPOINT_HINT, KIND_PROFILE_SYNC,
-    KIND_REACTION, KIND_RECEIPT, KIND_RELAY_UPDATE, KIND_ROSTER_GOSSIP, KIND_TEXT, MS_PER_DAY,
-    RECEIPT_TYPE_DELIVERED,
+    KIND_GROUP_INVITE, KIND_INTRODUCED_FRIEND_REQUEST, KIND_KEM_KEY, KIND_LAN_ENDPOINT_HINT,
+    KIND_PROFILE_SYNC, KIND_REACTION, KIND_RECEIPT, KIND_RELAY_UPDATE, KIND_ROSTER_GOSSIP,
+    KIND_TEXT, MS_PER_DAY, RECEIPT_TYPE_DELIVERED,
 };
 
 /// Exact carried+recently-held `msg_id` count advertised in one outgoing
@@ -139,6 +139,7 @@ pub fn core_pairwise_sender_authorized(
             | KIND_LAN_ENDPOINT_HINT
             | KIND_RELAY_UPDATE
             | KIND_ROSTER_GOSSIP
+            | KIND_KEM_KEY
             | KIND_ATTACHMENT_MANIFEST
             | KIND_REACTION
     );

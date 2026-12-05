@@ -1,7 +1,10 @@
 use std::{fs, path::PathBuf};
 
 use anyhow::{Context, Result};
-use cruisemesh_core::{decode_identity_bytes, encode_identity_bytes, generate_identity, Identity};
+use cruisemesh_core::{
+    core_identity_ensure_kem, decode_identity_bytes, encode_identity_bytes, generate_identity,
+    Identity,
+};
 
 #[cfg(windows)]
 use crate::platform::dpapi;
@@ -22,7 +25,16 @@ impl IdentityStore {
             let protected = fs::read(&self.path)
                 .with_context(|| format!("failed to read {}", self.path.display()))?;
             let encoded = dpapi::unprotect(&protected)?;
-            return decode_identity_bytes(encoded).context("saved helper identity is invalid");
+            let stored =
+                decode_identity_bytes(encoded).context("saved helper identity is invalid")?;
+            if stored.kem_seed.is_some() {
+                return Ok(stored);
+            }
+            // Saved before hybrid post-quantum sealing: mint the ML-KEM seed
+            // once and keep it beside the X25519 secret.
+            let upgraded = core_identity_ensure_kem(stored);
+            self.save(&upgraded)?;
+            return Ok(upgraded);
         }
 
         let identity = generate_identity();

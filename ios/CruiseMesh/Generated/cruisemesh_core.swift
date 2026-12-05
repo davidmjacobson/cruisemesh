@@ -4733,6 +4733,14 @@ public protocol MessageStoreProtocol : AnyObject {
     func advanceRelaySweepCursor(configKey: String, pageNextCursor: Int64, pageFullyProcessed: Bool, nowMs: Int64) throws  -> Int64
     
     /**
+     * Tell every contact who is owed it this identity's ML-KEM public key.
+     * Idempotent; see the module docs. Returns an empty pass for an identity
+     * with no ML-KEM seed (a throwaway per-device identity, or a shell that
+     * has not upgraded its stored identity yet).
+     */
+    func announceOwnKemKey(identity: Identity, nowMs: Int64) throws  -> KemKeyAnnouncement
+    
+    /**
      * **§9 step 5 and §10.1's contact leg: tell the contacts who are owed it.**
      *
      * Seals this person's current roster document pairwise to every contact
@@ -4775,6 +4783,20 @@ public protocol MessageStoreProtocol : AnyObject {
      * quiet rather than authoring envelopes nobody can accept.
      */
     func announceOwnRoster(identity: Identity, nowMs: Int64) throws  -> RosterGossipAnnouncement
+    
+    /**
+     * Apply a contact's [`KIND_KEM_KEY`] notice. `epoch_ms` is the signed
+     * body's timestamp. Returns whether the stored key changed.
+     *
+     * Scoped to the sealing sender: the caller passes the verified sender of
+     * the envelope, and only that contact's row is touched. A notice older
+     * than (or as old as) the one already applied is ignored, so a replayed
+     * copy cannot roll a contact back to a retired key; one stamped more than
+     * a day ahead of `now_ms` is refused. Either way the "send me yours" flag
+     * is honoured, because answering it costs one envelope and refusing it
+     * could strand a peer on classical sealing.
+     */
+    func applyContactKemKey(senderUserId: Data, content: KemKeyContent, epochMs: Int64, nowMs: Int64) throws  -> Bool
     
     /**
      * T23: apply a contact's relay-change notice to their stored endpoint.
@@ -5664,6 +5686,13 @@ public protocol MessageStoreProtocol : AnyObject {
      * buried it (DL-4).
      */
     func contactDeviceState(personUserId: Data, deviceId: Data) throws  -> ContactDeviceState
+    
+    /**
+     * The ML-KEM-1024 public key a contact has announced, or `None` while
+     * they have not (an older build, or a key notice still in flight). While
+     * it is `Some`, every pairwise envelope to them is hybrid.
+     */
+    func contactKemPublicKey(userId: Data) throws  -> Data?
     
     /**
      * The contact whose recent-day hints include `hint`; failing that, for a
@@ -8461,6 +8490,21 @@ open func advanceRelaySweepCursor(configKey: String, pageNextCursor: Int64, page
 }
     
     /**
+     * Tell every contact who is owed it this identity's ML-KEM public key.
+     * Idempotent; see the module docs. Returns an empty pass for an identity
+     * with no ML-KEM seed (a throwaway per-device identity, or a shell that
+     * has not upgraded its stored identity yet).
+     */
+open func announceOwnKemKey(identity: Identity, nowMs: Int64)throws  -> KemKeyAnnouncement {
+    return try  FfiConverterTypeKemKeyAnnouncement.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_cruisemesh_core_fn_method_messagestore_announce_own_kem_key(self.uniffiClonePointer(),
+        FfiConverterTypeIdentity.lower(identity),
+        FfiConverterInt64.lower(nowMs),$0
+    )
+})
+}
+    
+    /**
      * **§9 step 5 and §10.1's contact leg: tell the contacts who are owed it.**
      *
      * Seals this person's current roster document pairwise to every contact
@@ -8506,6 +8550,29 @@ open func announceOwnRoster(identity: Identity, nowMs: Int64)throws  -> RosterGo
     return try  FfiConverterTypeRosterGossipAnnouncement.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
     uniffi_cruisemesh_core_fn_method_messagestore_announce_own_roster(self.uniffiClonePointer(),
         FfiConverterTypeIdentity.lower(identity),
+        FfiConverterInt64.lower(nowMs),$0
+    )
+})
+}
+    
+    /**
+     * Apply a contact's [`KIND_KEM_KEY`] notice. `epoch_ms` is the signed
+     * body's timestamp. Returns whether the stored key changed.
+     *
+     * Scoped to the sealing sender: the caller passes the verified sender of
+     * the envelope, and only that contact's row is touched. A notice older
+     * than (or as old as) the one already applied is ignored, so a replayed
+     * copy cannot roll a contact back to a retired key; one stamped more than
+     * a day ahead of `now_ms` is refused. Either way the "send me yours" flag
+     * is honoured, because answering it costs one envelope and refusing it
+     * could strand a peer on classical sealing.
+     */
+open func applyContactKemKey(senderUserId: Data, content: KemKeyContent, epochMs: Int64, nowMs: Int64)throws  -> Bool {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_cruisemesh_core_fn_method_messagestore_apply_contact_kem_key(self.uniffiClonePointer(),
+        FfiConverterData.lower(senderUserId),
+        FfiConverterTypeKemKeyContent.lower(content),
+        FfiConverterInt64.lower(epochMs),
         FfiConverterInt64.lower(nowMs),$0
     )
 })
@@ -9749,6 +9816,19 @@ open func contactDeviceState(personUserId: Data, deviceId: Data)throws  -> Conta
     uniffi_cruisemesh_core_fn_method_messagestore_contact_device_state(self.uniffiClonePointer(),
         FfiConverterData.lower(personUserId),
         FfiConverterData.lower(deviceId),$0
+    )
+})
+}
+    
+    /**
+     * The ML-KEM-1024 public key a contact has announced, or `None` while
+     * they have not (an older build, or a key notice still in flight). While
+     * it is `Some`, every pairwise envelope to them is hybrid.
+     */
+open func contactKemPublicKey(userId: Data)throws  -> Data? {
+    return try  FfiConverterOptionData.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_cruisemesh_core_fn_method_messagestore_contact_kem_public_key(self.uniffiClonePointer(),
+        FfiConverterData.lower(userId),$0
     )
 })
 }
@@ -28084,10 +28164,14 @@ public func FfiConverterTypeGroupRelayMember_lower(_ value: GroupRelayMember) ->
 
 
 /**
- * A locally generated identity: both keypairs, private material included.
+ * A locally generated identity: its keypairs, private material included.
  *
- * The app is responsible for persisting `sign_sk` / `agree_sk` securely
- * (e.g. Android Keystore-backed storage); the core does not persist anything.
+ * The app is responsible for persisting `sign_sk` / `agree_sk` / `kem_seed`
+ * securely (e.g. Android Keystore-backed storage); the core does not persist
+ * anything. Shells persist the whole record through
+ * [`crate::encode_identity_bytes`], which carries the ML-KEM seed when one is
+ * present, so the seed lives wherever the X25519 secret lives and rides every
+ * `.cmbak` backup with it.
  */
 public struct Identity {
     public var userId: Data
@@ -28095,15 +28179,31 @@ public struct Identity {
     public var signSk: Data
     public var agreePk: Data
     public var agreeSk: Data
+    /**
+     * The 64-byte ML-KEM-1024 seed (`d || z`, FIPS 203) behind this
+     * identity's post-quantum key, used to open hybrid (version-3)
+     * envelopes. `None` on an identity minted before hybrid sealing existed
+     * and on a throwaway per-device identity; a shell upgrades the stored
+     * person identity with [`core_identity_ensure_kem`] when it loads it.
+     */
+    public var kemSeed: Data?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(userId: Data, signPk: Data, signSk: Data, agreePk: Data, agreeSk: Data) {
+    public init(userId: Data, signPk: Data, signSk: Data, agreePk: Data, agreeSk: Data, 
+        /**
+         * The 64-byte ML-KEM-1024 seed (`d || z`, FIPS 203) behind this
+         * identity's post-quantum key, used to open hybrid (version-3)
+         * envelopes. `None` on an identity minted before hybrid sealing existed
+         * and on a throwaway per-device identity; a shell upgrades the stored
+         * person identity with [`core_identity_ensure_kem`] when it loads it.
+         */kemSeed: Data? = nil) {
         self.userId = userId
         self.signPk = signPk
         self.signSk = signSk
         self.agreePk = agreePk
         self.agreeSk = agreeSk
+        self.kemSeed = kemSeed
     }
 }
 
@@ -28126,6 +28226,9 @@ extension Identity: Equatable, Hashable {
         if lhs.agreeSk != rhs.agreeSk {
             return false
         }
+        if lhs.kemSeed != rhs.kemSeed {
+            return false
+        }
         return true
     }
 
@@ -28135,6 +28238,7 @@ extension Identity: Equatable, Hashable {
         hasher.combine(signSk)
         hasher.combine(agreePk)
         hasher.combine(agreeSk)
+        hasher.combine(kemSeed)
     }
 }
 
@@ -28150,7 +28254,8 @@ public struct FfiConverterTypeIdentity: FfiConverterRustBuffer {
                 signPk: FfiConverterData.read(from: &buf), 
                 signSk: FfiConverterData.read(from: &buf), 
                 agreePk: FfiConverterData.read(from: &buf), 
-                agreeSk: FfiConverterData.read(from: &buf)
+                agreeSk: FfiConverterData.read(from: &buf), 
+                kemSeed: FfiConverterOptionData.read(from: &buf)
         )
     }
 
@@ -28160,6 +28265,7 @@ public struct FfiConverterTypeIdentity: FfiConverterRustBuffer {
         FfiConverterData.write(value.signSk, into: &buf)
         FfiConverterData.write(value.agreePk, into: &buf)
         FfiConverterData.write(value.agreeSk, into: &buf)
+        FfiConverterOptionData.write(value.kemSeed, into: &buf)
     }
 }
 
@@ -28478,6 +28584,204 @@ public func FfiConverterTypeIntroductionTicket_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeIntroductionTicket_lower(_ value: IntroductionTicket) -> RustBuffer {
     return FfiConverterTypeIntroductionTicket.lower(value)
+}
+
+
+/**
+ * What one [`MessageStore::announce_own_kem_key`] pass did.
+ */
+public struct KemKeyAnnouncement {
+    /**
+     * One authored, sealed, durably queued envelope per contact newly told.
+     * The recipient is `message.chat_id`. Already queued, so a failed send
+     * costs a delay, not a delivery.
+     */
+    public var envelopes: [AuthoredEnvelope]
+    /**
+     * Contacts that already hold this key and were left alone.
+     */
+    public var alreadyCurrent: UInt32
+    /**
+     * Blocked contacts, which are told nothing.
+     */
+    public var skippedBlocked: UInt32
+    /**
+     * Contacts this pass could not author for; left unrecorded so the next
+     * pass retries them.
+     */
+    public var failed: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * One authored, sealed, durably queued envelope per contact newly told.
+         * The recipient is `message.chat_id`. Already queued, so a failed send
+         * costs a delay, not a delivery.
+         */envelopes: [AuthoredEnvelope], 
+        /**
+         * Contacts that already hold this key and were left alone.
+         */alreadyCurrent: UInt32, 
+        /**
+         * Blocked contacts, which are told nothing.
+         */skippedBlocked: UInt32, 
+        /**
+         * Contacts this pass could not author for; left unrecorded so the next
+         * pass retries them.
+         */failed: UInt32) {
+        self.envelopes = envelopes
+        self.alreadyCurrent = alreadyCurrent
+        self.skippedBlocked = skippedBlocked
+        self.failed = failed
+    }
+}
+
+
+
+extension KemKeyAnnouncement: Equatable, Hashable {
+    public static func ==(lhs: KemKeyAnnouncement, rhs: KemKeyAnnouncement) -> Bool {
+        if lhs.envelopes != rhs.envelopes {
+            return false
+        }
+        if lhs.alreadyCurrent != rhs.alreadyCurrent {
+            return false
+        }
+        if lhs.skippedBlocked != rhs.skippedBlocked {
+            return false
+        }
+        if lhs.failed != rhs.failed {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(envelopes)
+        hasher.combine(alreadyCurrent)
+        hasher.combine(skippedBlocked)
+        hasher.combine(failed)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeKemKeyAnnouncement: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> KemKeyAnnouncement {
+        return
+            try KemKeyAnnouncement(
+                envelopes: FfiConverterSequenceTypeAuthoredEnvelope.read(from: &buf), 
+                alreadyCurrent: FfiConverterUInt32.read(from: &buf), 
+                skippedBlocked: FfiConverterUInt32.read(from: &buf), 
+                failed: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: KemKeyAnnouncement, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeAuthoredEnvelope.write(value.envelopes, into: &buf)
+        FfiConverterUInt32.write(value.alreadyCurrent, into: &buf)
+        FfiConverterUInt32.write(value.skippedBlocked, into: &buf)
+        FfiConverterUInt32.write(value.failed, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKemKeyAnnouncement_lift(_ buf: RustBuffer) throws -> KemKeyAnnouncement {
+    return try FfiConverterTypeKemKeyAnnouncement.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKemKeyAnnouncement_lower(_ value: KemKeyAnnouncement) -> RustBuffer {
+    return FfiConverterTypeKemKeyAnnouncement.lower(value)
+}
+
+
+/**
+ * The decoded content of a [`KIND_KEM_KEY`] body.
+ */
+public struct KemKeyContent {
+    /**
+     * The sender's ML-KEM-1024 public key (1568 bytes).
+     */
+    public var kemPk: Data
+    /**
+     * True when the sender does not yet hold the recipient's key and asks
+     * for it in return.
+     */
+    public var wantsYours: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The sender's ML-KEM-1024 public key (1568 bytes).
+         */kemPk: Data, 
+        /**
+         * True when the sender does not yet hold the recipient's key and asks
+         * for it in return.
+         */wantsYours: Bool) {
+        self.kemPk = kemPk
+        self.wantsYours = wantsYours
+    }
+}
+
+
+
+extension KemKeyContent: Equatable, Hashable {
+    public static func ==(lhs: KemKeyContent, rhs: KemKeyContent) -> Bool {
+        if lhs.kemPk != rhs.kemPk {
+            return false
+        }
+        if lhs.wantsYours != rhs.wantsYours {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(kemPk)
+        hasher.combine(wantsYours)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeKemKeyContent: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> KemKeyContent {
+        return
+            try KemKeyContent(
+                kemPk: FfiConverterData.read(from: &buf), 
+                wantsYours: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: KemKeyContent, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.kemPk, into: &buf)
+        FfiConverterBool.write(value.wantsYours, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKemKeyContent_lift(_ buf: RustBuffer) throws -> KemKeyContent {
+    return try FfiConverterTypeKemKeyContent.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKemKeyContent_lower(_ value: KemKeyContent) -> RustBuffer {
+    return FfiConverterTypeKemKeyContent.lower(value)
 }
 
 
@@ -52118,6 +52422,36 @@ public func coreHelloIdentityMatches(currentUserId: Data?, helloUserId: Data) ->
 })
 }
 /**
+ * Return `identity` with an ML-KEM-1024 seed, minting a fresh random one if
+ * it has none. Shells call this on the identity they load at start and
+ * persist the result when the seed was just minted (the returned record then
+ * differs from the stored one). Idempotent for an identity that already has
+ * a seed.
+ *
+ * The seed is independent randomness, deliberately *not* derived from the
+ * X25519 or Ed25519 secrets: an attacker who can recover those from their
+ * public keys (the quantum threat this key exists for) would otherwise
+ * recover the ML-KEM key with them.
+ */
+public func coreIdentityEnsureKem(identity: Identity) -> Identity {
+    return try!  FfiConverterTypeIdentity.lift(try! rustCall() {
+    uniffi_cruisemesh_core_fn_func_core_identity_ensure_kem(
+        FfiConverterTypeIdentity.lower(identity),$0
+    )
+})
+}
+/**
+ * This identity's ML-KEM-1024 public key (1568 bytes), or `None` when it has
+ * no seed yet.
+ */
+public func coreIdentityKemPublicKey(identity: Identity) -> Data? {
+    return try!  FfiConverterOptionData.lift(try! rustCall() {
+    uniffi_cruisemesh_core_fn_func_core_identity_kem_public_key(
+        FfiConverterTypeIdentity.lower(identity),$0
+    )
+})
+}
+/**
  * Inbound flood-dedupe, expiry, and public-header resource gate
  * (DESIGN.md §5.3).
  *
@@ -54851,6 +55185,10 @@ public func decodeGroupMetadataUpdate(bytes: Data)throws  -> GroupMetadataUpdate
     )
 })
 }
+/**
+ * Decode [`encode_identity_bytes`]: 144 bytes (an identity from before
+ * hybrid sealing, `kem_seed` `None`) or 208 bytes (with its ML-KEM seed).
+ */
 public func decodeIdentityBytes(bytes: Data)throws  -> Identity {
     return try  FfiConverterTypeIdentity.lift(try rustCallWithError(FfiConverterTypeCoreBackupError.lift) {
     uniffi_cruisemesh_core_fn_func_decode_identity_bytes(
@@ -54861,6 +55199,18 @@ public func decodeIdentityBytes(bytes: Data)throws  -> Identity {
 public func decodeIntroducedFriendRequest(bytes: Data)throws  -> IntroducedFriendRequest {
     return try  FfiConverterTypeIntroducedFriendRequest.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
     uniffi_cruisemesh_core_fn_func_decode_introduced_friend_request(
+        FfiConverterData.lower(bytes),$0
+    )
+})
+}
+/**
+ * Decode and validate a [`KIND_KEM_KEY`] body. Unknown flag bits are
+ * ignored so a later build can add some; a different version or length, or
+ * a key that fails FIPS 203's encapsulation-key check, is malformed.
+ */
+public func decodeKemKeyContent(bytes: Data)throws  -> KemKeyContent {
+    return try  FfiConverterTypeKemKeyContent.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_cruisemesh_core_fn_func_decode_kem_key_content(
         FfiConverterData.lower(bytes),$0
     )
 })
@@ -55146,6 +55496,13 @@ public func encodeHello2(userId: Data, capabilities: UInt32)throws  -> Data {
     )
 })
 }
+/**
+ * The fixed-layout identity encoding both shells persist and every `.cmbak`
+ * carries: `user_id(16) || sign_pk(32) || sign_sk(32) || agree_pk(32) ||
+ * agree_sk(32)`, followed by `kem_seed(64)` when the identity has an ML-KEM
+ * key. A seed of any other length is not written (the identity then encodes
+ * as classical, and [`crate::core_identity_ensure_kem`] mints a fresh one).
+ */
 public func encodeIdentityBytes(identity: Identity) -> Data {
     return try!  FfiConverterData.lift(try! rustCall() {
     uniffi_cruisemesh_core_fn_func_encode_identity_bytes(
@@ -55157,6 +55514,16 @@ public func encodeIntroducedFriendRequest(request: IntroducedFriendRequest) -> D
     return try!  FfiConverterData.lift(try! rustCall() {
     uniffi_cruisemesh_core_fn_func_encode_introduced_friend_request(
         FfiConverterTypeIntroducedFriendRequest.lower(request),$0
+    )
+})
+}
+/**
+ * Encode a [`KIND_KEM_KEY`] body: `0x01 || flags || kem_pk(1568)`.
+ */
+public func encodeKemKeyContent(content: KemKeyContent)throws  -> Data {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_cruisemesh_core_fn_func_encode_kem_key_content(
+        FfiConverterTypeKemKeyContent.lower(content),$0
     )
 })
 }
@@ -55835,8 +56202,11 @@ public func openGroupMessage(group: Group, sealed: Data)throws  -> OpenedMessage
 })
 }
 /**
- * Open a sealed envelope with `recipient`'s X25519 key, verify the embedded
+ * Open a sealed envelope with `recipient`'s keys, verify the embedded
  * signature, and return the sender's UserID alongside the plaintext payload.
+ *
+ * Opens every pairwise version this build knows: 1 and 2 with the X25519
+ * key, 3 (hybrid) with the X25519 key and the identity's ML-KEM seed.
  */
 public func openMessage(recipient: Identity, sealed: Data)throws  -> OpenedMessage {
     return try  FfiConverterTypeOpenedMessage.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
@@ -57576,6 +57946,12 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_func_core_hello_identity_matches() != 7419) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_cruisemesh_core_checksum_func_core_identity_ensure_kem() != 31313) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_cruisemesh_core_checksum_func_core_identity_kem_public_key() != 21578) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_cruisemesh_core_checksum_func_core_inbound_gate() != 47063) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -57996,10 +58372,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_func_decode_group_metadata_update() != 28762) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cruisemesh_core_checksum_func_decode_identity_bytes() != 3390) {
+    if (uniffi_cruisemesh_core_checksum_func_decode_identity_bytes() != 31807) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_func_decode_introduced_friend_request() != 4415) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_cruisemesh_core_checksum_func_decode_kem_key_content() != 22710) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_func_decode_lan_endpoint_content() != 35972) {
@@ -58065,10 +58444,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_func_encode_hello2() != 33297) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cruisemesh_core_checksum_func_encode_identity_bytes() != 19325) {
+    if (uniffi_cruisemesh_core_checksum_func_encode_identity_bytes() != 28737) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_func_encode_introduced_friend_request() != 7571) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_cruisemesh_core_checksum_func_encode_kem_key_content() != 49385) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_func_encode_lan_endpoint() != 45507) {
@@ -58197,7 +58579,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_func_open_group_message() != 20328) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cruisemesh_core_checksum_func_open_message() != 14849) {
+    if (uniffi_cruisemesh_core_checksum_func_open_message() != 37653) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_func_parse_frame() != 28787) {
@@ -58764,7 +59146,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_method_messagestore_advance_relay_sweep_cursor() != 33864) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_cruisemesh_core_checksum_method_messagestore_announce_own_kem_key() != 1846) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_announce_own_roster() != 44394) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_cruisemesh_core_checksum_method_messagestore_apply_contact_kem_key() != 44701) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_apply_contact_relay_update() != 34108) {
@@ -58918,6 +59306,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_contact_device_state() != 34246) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_cruisemesh_core_checksum_method_messagestore_contact_kem_public_key() != 10586) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_contact_matching_hint() != 11008) {

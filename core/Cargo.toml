@@ -39,6 +39,8 @@ snow = "0.10"
 sha2 = "0.10"
 aes-gcm = "0.10"
 pbkdf2 = "0.12"
+ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
+hkdf = "0.12"
 
 [build-dependencies]
 uniffi = { version = "0.28", features = ["build"] }
