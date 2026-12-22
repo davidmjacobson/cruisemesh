@@ -395,9 +395,9 @@
     <string name="ui_new_message">New message</string>
     <string name="ui_profile">Profile</string>
     <!-- Composer notice: which direction of this chat cannot cross the internet -->
-    <string name="ui_composer_replies_cannot_reach_you">Your messages will reach %1$s, but their replies only arrive when you\'re near each other. Set up a Shore Pass to get replies anywhere.</string>
-    <string name="ui_composer_they_cannot_be_reached">Messages you send %1$s while you\'re apart wait in your family\'s Shore Pass mailbox until their phone picks them up. If their phone isn\'t set up with your pass, they\'ll wait until you\'re near each other.</string>
-    <string name="ui_composer_neither_direction_works">Neither phone has a Shore Pass, so messages only cross when you\'re near each other. Either of you can set one up.</string>
+    <string name="ui_composer_replies_cannot_reach_you">Your messages will reach %1$s, but their replies only arrive when you\'re near each other or on the same Wi-Fi. Set up a Shore Pass to get replies anywhere.</string>
+    <string name="ui_composer_they_cannot_be_reached">Messages you send %1$s while you\'re apart wait in your family\'s Shore Pass mailbox until their phone picks them up. If their phone isn\'t set up with your pass, they\'ll wait until you\'re near each other or on the same Wi-Fi.</string>
+    <string name="ui_composer_neither_direction_works">Neither phone has a Shore Pass, so messages only cross when you\'re near each other or on the same Wi-Fi. Either of you can set one up.</string>
     <!-- Shore Pass -->
     <string name="ui_shore_pass">Shore Pass</string>
     <string name="ui_setting_up_shore_pass">Setting up Shore Pass</string>
