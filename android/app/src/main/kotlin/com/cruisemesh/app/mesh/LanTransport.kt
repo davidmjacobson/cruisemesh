@@ -330,6 +330,25 @@ internal class LanTransport(
     // handler only, alongside the rest of the per-network session state.
     private var listeningOnFallbackPort = false
 
+    // Refusals in a row of the two mDNS halves and of the listener. Main
+    // handler only, like the runnables that act on them.
+    private var advertiseFailures = 0
+    private var discoveryFailures = 0
+    private var listenerFailures = 0
+    private val advertiseRetryRunnable = Runnable {
+        val network = wifiNetwork
+        val port = serverSocket?.localPort
+        if (started && network != null && port != null && registrationListener == null) advertiseListener(network, port)
+    }
+    private val discoveryRetryRunnable = Runnable {
+        val network = wifiNetwork
+        if (started && network != null && serverSocket != null && discoveryListener == null) startDiscovery(network)
+    }
+    private val listenerRetryRunnable = Runnable {
+        val network = wifiNetwork
+        if (started && network != null && serverSocket == null) restartNetworkSession(network)
+    }
+
     private val defaultPortRebindRunnable = Runnable {
         if (!started || wifiNetwork == null || !listeningOnFallbackPort) return@Runnable
         probeDefaultLanPort()
@@ -772,29 +791,18 @@ internal class LanTransport(
         teardownNetworkSession()
         if (!started || wifiNetwork != network) return
 
-        val listener = openListener() ?: return
+        val listener = openListener() ?: run {
+            listenerFailures += 1
+            mainHandler.postDelayed(listenerRetryRunnable, RadioRetry.delayMs(listenerFailures))
+            return
+        }
+        listenerFailures = 0
         serverSocket = listener
         listeningOnFallbackPort = listener.localPort != lanDefaultTcpPort().toInt()
         acceptExecutor.execute { acceptLoop(listener) }
 
         advertiseListener(network, listener.localPort)
-
-        val discovery = makeDiscoveryListener()
-        discoveryListener = discovery
-        try {
-            if (supportsNetworkScopedDiscovery()) {
-                discoverServicesOnNetwork(network, discovery)
-            } else {
-                @Suppress("DEPRECATION")
-                nsdManager.discoverServices(
-                    lanServiceType(),
-                    NsdManager.PROTOCOL_DNS_SD,
-                    discovery,
-                )
-            }
-        } catch (error: RuntimeException) {
-            Log.w(TAG, "Unable to discover LAN peers", error)
-        }
+        startDiscovery(network)
 
         val localEndpoint = localEndpoint(network, listener.localPort)
         currentNetworkId = lanNetworkId(connectivityManager, network)
@@ -820,6 +828,44 @@ internal class LanTransport(
         if (listeningOnFallbackPort) scheduleDefaultPortRebind()
     }
 
+    private fun startDiscovery(network: Network) {
+        val discovery = makeDiscoveryListener()
+        discoveryListener = discovery
+        try {
+            if (supportsNetworkScopedDiscovery()) {
+                discoverServicesOnNetwork(network, discovery)
+            } else {
+                @Suppress("DEPRECATION")
+                nsdManager.discoverServices(
+                    lanServiceType(),
+                    NsdManager.PROTOCOL_DNS_SD,
+                    discovery,
+                )
+            }
+        } catch (error: RuntimeException) {
+            Log.w(TAG, "Unable to discover LAN peers", error)
+            onDiscoveryRefused(discovery)
+        }
+    }
+
+    /** Main handler. Ignores a listener that has been replaced since. */
+    private fun onDiscoveryRefused(listener: NsdManager.DiscoveryListener) {
+        if (discoveryListener !== listener) return
+        discoveryListener = null
+        discoveryFailures += 1
+        mainHandler.removeCallbacks(discoveryRetryRunnable)
+        mainHandler.postDelayed(discoveryRetryRunnable, RadioRetry.delayMs(discoveryFailures))
+    }
+
+    /** Main handler. Ignores a listener that has been replaced since. */
+    private fun onRegistrationRefused(listener: NsdManager.RegistrationListener) {
+        if (registrationListener !== listener) return
+        registrationListener = null
+        advertiseFailures += 1
+        mainHandler.removeCallbacks(advertiseRetryRunnable)
+        mainHandler.postDelayed(advertiseRetryRunnable, RadioRetry.delayMs(advertiseFailures))
+    }
+
     /** Publishes this listener over mDNS. Also used when the port moves. */
     private fun advertiseListener(network: Network, port: Int) {
         // The opaque token is also the cross-platform connection-election
@@ -843,6 +889,7 @@ internal class LanTransport(
             nsdManager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, registration)
         } catch (error: RuntimeException) {
             Log.w(TAG, "Unable to advertise LAN transport", error)
+            onRegistrationRefused(registration)
         }
     }
 
@@ -992,8 +1039,18 @@ internal class LanTransport(
         while (started && !server.isClosed) {
             val socket = try {
                 server.accept()
-            } catch (_: IOException) {
-                break
+            } catch (error: IOException) {
+                if (server.isClosed) break
+                // One failed accept -- a caller that hung up first, or a
+                // moment with no file descriptors to spare -- used to end this
+                // loop and leave the port open with nobody answering it.
+                Log.w(TAG, "LAN accept failed; still listening", error)
+                try {
+                    Thread.sleep(ACCEPT_RETRY_MS)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                continue
             }
             if (!tryAcquireSocketSlot()) {
                 socket.closeQuietly()
@@ -1831,6 +1888,7 @@ internal class LanTransport(
             mainHandler.post {
                 if (started && serverSocket != null) {
                     registeredServiceName = serviceInfo.serviceName
+                    if (registrationListener === listener) advertiseFailures = 0
                 } else {
                     unregisterService(listener)
                 }
@@ -1838,7 +1896,9 @@ internal class LanTransport(
         }
 
         override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+            val listener = this
             Log.w(TAG, "LAN service registration failed: $errorCode")
+            mainHandler.post { onRegistrationRefused(listener) }
         }
 
         override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = Unit
@@ -1849,7 +1909,11 @@ internal class LanTransport(
         override fun onDiscoveryStarted(serviceType: String) {
             val listener = this
             mainHandler.post {
-                if (!started || serverSocket == null) stopDiscovery(listener)
+                if (!started || serverSocket == null) {
+                    stopDiscovery(listener)
+                } else if (discoveryListener === listener) {
+                    discoveryFailures = 0
+                }
             }
         }
 
@@ -1886,7 +1950,9 @@ internal class LanTransport(
         override fun onDiscoveryStopped(serviceType: String) = Unit
 
         override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+            val listener = this
             Log.w(TAG, "LAN discovery failed to start: $errorCode")
+            mainHandler.post { onDiscoveryRefused(listener) }
         }
 
         override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
@@ -2064,6 +2130,9 @@ internal class LanTransport(
     private fun teardownNetworkSession() {
         mainHandler.removeCallbacks(automaticScanRunnable)
         mainHandler.removeCallbacks(defaultPortRebindRunnable)
+        mainHandler.removeCallbacks(advertiseRetryRunnable)
+        mainHandler.removeCallbacks(discoveryRetryRunnable)
+        mainHandler.removeCallbacks(listenerRetryRunnable)
         listeningOnFallbackPort = false
         scanPlanner.onNetworkLost()
         scanBuildGate.reset {
@@ -2411,6 +2480,7 @@ internal class LanTransport(
         // not a cosmetic tidy-up -- it is the difference between being
         // findable on this Wi-Fi and being findable only through mDNS.
         private const val DEFAULT_PORT_REBIND_RETRY_MS = 60_000L
+        private const val ACCEPT_RETRY_MS = 1_000L
         private const val MAX_PACKET_SIZE = 65_535
         private fun writePacket(output: DataOutputStream, bytes: ByteArray) {
             require(bytes.isNotEmpty() && bytes.size <= MAX_PACKET_SIZE)

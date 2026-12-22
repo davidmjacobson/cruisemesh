@@ -198,6 +198,9 @@ class BlePeripheral(
     private var advertiser: BluetoothLeAdvertiser? = null
     private var outboundCharacteristic: BluetoothGattCharacteristic? = null
 
+    /** Whether the GATT server opened; false after a [start] Android refused. */
+    val isRunning: Boolean get() = gattServer != null
+
     private val connectedDevices = mutableMapOf<String, BluetoothDevice>()
     private val negotiatedMtu = mutableMapOf<String, Int>()
     private val reassemblers = mutableMapOf<String, FrameReassembler>()

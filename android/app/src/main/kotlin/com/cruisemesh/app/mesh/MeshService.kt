@@ -86,6 +86,11 @@ private const val LAN_HEALTH_INTERVAL_MS = 30_000L
 // `should_redigest`); this only sets the polling granularity.
 private const val DIGEST_MAINTENANCE_INTERVAL_MS = 60_000L
 
+// How long, and how often, a service started before the account can be read
+// waits for it: five minutes in all.
+private const val ACCOUNT_RETRY_MS = 10_000L
+private const val MAX_ACCOUNT_RETRIES = 30
+
 internal fun bluetoothAudioConnectedFromProfileState(state: Int): Boolean? = when (state) {
     BluetoothProfile.STATE_CONNECTED -> true
     BluetoothProfile.STATE_DISCONNECTED -> false
@@ -518,6 +523,7 @@ class MeshService : Service() {
     private val radioPowerRunnable = object : Runnable {
         override fun run() {
             refreshCarryQueueSignal()
+            restartRefusedMeshRoles()
             if (running) relayMainHandler.postDelayed(this, RADIO_POWER_CHECK_INTERVAL_MS)
         }
     }
@@ -562,6 +568,11 @@ class MeshService : Service() {
                 }
             }
         }
+    }
+
+    private var accountRetries = 0
+    private val accountRetryRunnable = Runnable {
+        if (!running) onStartCommand(null, 0, 0)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -618,21 +629,33 @@ class MeshService : Service() {
             return START_NOT_STICKY
         }
 
+        // MainActivity creates the identity on first launch, well before the
+        // mesh can be started (DESIGN.md §6.2); this service never does. What
+        // it can meet, mostly when Android starts it with nobody watching, is a
+        // Keystore or a disk that is not ready. Stopping for good on the first
+        // refusal would leave the phone out of the mesh until somebody happened
+        // to open the app, so it stays in the foreground and asks again.
         val loadedIdentity = IdentityStore.load(this)
-        if (loadedIdentity == null) {
-            // Shouldn't happen in practice -- MainActivity generates and
-            // persists an identity on first launch, well before the mesh
-            // can be started (DESIGN.md §6.2) -- but sealing/opening
-            // requires one, so there's nothing useful this service can do
-            // without it.
+        val openedStore = runCatching { AppStore.get(this) }
+            .onFailure { Log.e(TAG, "The message database cannot be opened right now", it) }
+            .getOrNull()
+        if (loadedIdentity == null || openedStore == null) {
+            relayMainHandler.removeCallbacks(accountRetryRunnable)
+            if (accountRetries < MAX_ACCOUNT_RETRIES) {
+                accountRetries += 1
+                Log.w(TAG, "Account not readable yet; retry $accountRetries of $MAX_ACCOUNT_RETRIES")
+                relayMainHandler.postDelayed(accountRetryRunnable, ACCOUNT_RETRY_MS)
+                return START_STICKY
+            }
             MeshRuntimeStatus.markStopped()
-            Log.e(TAG, "No identity persisted; stopping mesh service")
+            Log.e(TAG, "Account not readable; stopping mesh service")
             stopSelf()
             return START_NOT_STICKY
         }
+        accountRetries = 0
         identity = loadedIdentity
         MeshRouter.setLocalUserId(loadedIdentity.userId)
-        store = AppStore.get(this)
+        store = openedStore
         // specs/multi-device-v1.md §10 step 5: a device its person removed does
         // not come back up. Core's gate would refuse everything this service
         // does anyway, but a foreground notification saying the mesh is running
@@ -849,6 +872,7 @@ class MeshService : Service() {
         cancelLanHealth()
         cancelDigestMaintenance()
         cancelRadioPowerChecks()
+        relayMainHandler.removeCallbacks(accountRetryRunnable)
         // A debounced failover resume can still be pending on relayMainHandler.
         // Its posted callback re-checks `running` (already false above) before
         // submitting anything to storeExecutor, so it cannot outlive this;
@@ -1000,6 +1024,23 @@ class MeshService : Service() {
      * see them as "already running" and never rebuild. The [stopMeshRoles] here
      * nulls those handles first so the following start creates fresh ones.
      */
+    /**
+     * Android can refuse the GATT server or the scanner, typically in the
+     * moments after Bluetooth comes back on, and reports nothing later. Both
+     * starts are no-ops for a role that is up, so asking again is safe.
+     */
+    private fun restartRefusedMeshRoles() {
+        if (!running || !meshRolesRunning || !isBluetoothOn() || !LinkVisibility.mayAdvertise()) return
+        if (!peripheral.isRunning) {
+            Log.w(TAG, "Peripheral role is not running; starting it again")
+            peripheral.start()
+        }
+        if (!central.isRunning) {
+            Log.w(TAG, "Central role is not running; starting it again")
+            central.start()
+        }
+    }
+
     private fun restartMeshRoles() {
         stopMeshRoles()
         startMeshRoles()
