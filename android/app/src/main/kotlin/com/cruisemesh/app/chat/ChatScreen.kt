@@ -1,5 +1,7 @@
 package com.cruisemesh.app.chat
 
+import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.channels.Channel
 import android.Manifest
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -275,10 +277,11 @@ fun ChatScreen(
         ShareContactPolicy.availability(store.getContactDiscoveryPolicy(contact.userId), isBlocked)
     }
     var replyingTo by remember(contact.userId) { mutableStateOf<StoredMessage?>(null) }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    // Saved: Android often drops this app while the camera is in front of it.
+    var pendingCameraUri by rememberSaveable { mutableStateOf<Uri?>(null) }
     // A photo picked but not yet sent: shown as a preview card above the composer
     // so a caption can ride along with it in a single attachment (see [onSend]).
-    var pendingPhoto by remember { mutableStateOf<ByteArray?>(null) }
+    var pendingPhoto by rememberStagedPhoto(contact.userId)
     // The staged photo currently open in the markup editor, or null when it is
     // closed (specs/photo-markup.md).
     var drawingPhoto by remember { mutableStateOf<ByteArray?>(null) }
@@ -289,23 +292,35 @@ fun ChatScreen(
     fun replyTargetId(message: StoredMessage): ByteArray? =
         store.messageReference(message.chatId, message.senderUserId, message.lamport)?.msgId
 
+    // A reload reads the whole history, photos included, and every message and
+    // receipt asks for one. So: never on the main thread, and requests that
+    // arrive while one is running collapse into a single repeat.
+    val reloadRequests = remember(contact.userId) { Channel<Unit>(Channel.CONFLATED) }
     fun reload() {
-        currentContact = store.getContact(contact.userId) ?: currentContact
-        messages = store.messagesForChat(currentContact.userId)
-        consumedHiddenLamports = store.consumedHiddenLamports(currentContact.userId)
-        contactAvatar = store.contactAvatar(currentContact.userId)
-        deliveredThrough = store.receiptThrough(currentContact.userId, ownUserId, RECEIPT_TYPE_DELIVERED)
-        readThrough = store.receiptThrough(currentContact.userId, ownUserId, RECEIPT_TYPE_READ)
-        deliveredVia = store.receiptViaTransport(currentContact.userId, ownUserId, RECEIPT_TYPE_DELIVERED)
-        identityCloneWarning = runCatching {
-            store.hasIdentityCloneWarning(currentContact.userId)
-        }.getOrDefault(false)
-        safetyFact = runCatching {
-            latestSafetyFact(store.contactSafetyFacts(false), currentContact.userId)
-        }.getOrNull()
+        reloadRequests.trySend(Unit)
+    }
+    LaunchedEffect(contact.userId) {
+        for (request in reloadRequests) {
+            val fresh = withContext(Dispatchers.IO) { loadChatSnapshot(store, contact.userId, ownUserId) }
+            currentContact = fresh.contact ?: currentContact
+            messages = fresh.messages
+            consumedHiddenLamports = fresh.consumedHiddenLamports
+            contactAvatar = fresh.contactAvatar
+            deliveredThrough = fresh.deliveredThrough
+            readThrough = fresh.readThrough
+            deliveredVia = fresh.deliveredVia
+            identityCloneWarning = fresh.identityCloneWarning
+            safetyFact = fresh.safetyFact
+        }
     }
 
     fun stagePhoto(jpeg: ByteArray?) = stagePhotoOrWarn(context, jpeg) { pendingPhoto = it }
+
+    fun preparePhoto(uri: Uri) {
+        coroutineScope.launch {
+            stagePhoto(withContext(Dispatchers.IO) { MediaCompressor.compressImageUri(context, uri) })
+        }
+    }
 
     fun showSendFailure(message: String = SEND_FAILURE_MESSAGE) =
         showSendFailureSnackbar(coroutineScope, snackbarHostState, message)
@@ -335,9 +350,7 @@ fun ChatScreen(
     val galleryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia(),
     ) { uri ->
-        if (uri != null) {
-            stagePhoto(MediaCompressor.compressImageUri(context, uri))
-        }
+        if (uri != null) preparePhoto(uri)
     }
 
     val cameraLauncher = rememberLauncherForActivityResult(
@@ -345,9 +358,7 @@ fun ChatScreen(
     ) { success ->
         val uri = pendingCameraUri
         pendingCameraUri = null
-        if (success && uri != null) {
-            stagePhoto(MediaCompressor.compressImageUri(context, uri))
-        }
+        if (success && uri != null) preparePhoto(uri)
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -581,6 +592,30 @@ fun ChatScreen(
         )
     }
 }
+
+private class ChatSnapshot(
+    val contact: Contact?,
+    val messages: List<StoredMessage>,
+    val consumedHiddenLamports: List<ConsumedHiddenLamport>,
+    val contactAvatar: ByteArray?,
+    val deliveredThrough: ULong,
+    val readThrough: ULong,
+    val deliveredVia: UByte?,
+    val identityCloneWarning: Boolean,
+    val safetyFact: ContactSafetyFact?,
+)
+
+private fun loadChatSnapshot(store: MessageStore, chatId: ByteArray, ownUserId: ByteArray) = ChatSnapshot(
+    contact = store.getContact(chatId),
+    messages = store.messagesForChat(chatId),
+    consumedHiddenLamports = store.consumedHiddenLamports(chatId),
+    contactAvatar = store.contactAvatar(chatId),
+    deliveredThrough = store.receiptThrough(chatId, ownUserId, RECEIPT_TYPE_DELIVERED),
+    readThrough = store.receiptThrough(chatId, ownUserId, RECEIPT_TYPE_READ),
+    deliveredVia = store.receiptViaTransport(chatId, ownUserId, RECEIPT_TYPE_DELIVERED),
+    identityCloneWarning = runCatching { store.hasIdentityCloneWarning(chatId) }.getOrDefault(false),
+    safetyFact = runCatching { latestSafetyFact(store.contactSafetyFacts(false), chatId) }.getOrNull(),
+)
 
 internal fun launchCamera(context: android.content.Context, onReady: (Uri) -> Unit) {
     onReady(createCameraCaptureUri(context))

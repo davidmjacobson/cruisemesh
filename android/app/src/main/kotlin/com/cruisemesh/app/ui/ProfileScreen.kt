@@ -1,5 +1,11 @@
 package com.cruisemesh.app.ui
 
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import android.Manifest
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -70,28 +76,32 @@ fun ProfileScreen(
 
     fun bumpAndSync() = onProfileChanged(ProfileStore.bumpOwnAvatarEpoch(context))
 
-    val pickPhotoLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia(),
-    ) { uri ->
-        if (uri != null) {
-            ProfilePhotoStore.saveFromUri(context, uri)?.let {
-                avatarPath = it
+    val photoScope = rememberCoroutineScope()
+    fun savePhoto(uri: Uri) {
+        // Finishes even if the person has already gone back: a photo saved but
+        // never announced would show here and nowhere else.
+        photoScope.launch(NonCancellable) {
+            val saved = withContext(Dispatchers.IO) { ProfilePhotoStore.saveFromUri(context, uri) }
+            if (saved != null) {
+                avatarPath = saved
                 bumpAndSync()
             }
         }
     }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+
+    val pickPhotoLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) savePhoto(uri)
+    }
+    // Saved: Android often drops this app while the camera is in front of it.
+    var pendingCameraUri by rememberSaveable { mutableStateOf<Uri?>(null) }
     val takePhotoLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.TakePicture(),
     ) { success ->
         val uri = pendingCameraUri
         pendingCameraUri = null
-        if (success && uri != null) {
-            ProfilePhotoStore.saveFromUri(context, uri)?.let {
-                avatarPath = it
-                bumpAndSync()
-            }
-        }
+        if (success && uri != null) savePhoto(uri)
     }
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
