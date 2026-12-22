@@ -9554,6 +9554,34 @@ pub(crate) fn store_err(e: rusqlite::Error) -> CoreError {
     CoreError::Store(e.to_string())
 }
 
+/// Whether a failed [`MessageStore::open`] describes the phone's condition
+/// rather than a damaged database: storage is full, another connection holds
+/// the lock, or the file cannot be read or written yet (iOS keeps it
+/// encrypted until the first unlock after a restart).
+///
+/// A shell must keep the database file and try again when this is true.
+/// Setting the file aside and starting fresh is only right when it is false,
+/// because the history and contacts inside are otherwise intact.
+///
+/// `error_text` is the text of the error `open` returned. The match is on
+/// SQLite's own fixed messages (`sqlite3_errstr`), which survive the trip
+/// through [`CoreError::Store`]; the result code does not.
+#[uniffi::export]
+pub fn store_open_failure_is_temporary(error_text: String) -> bool {
+    const TEMPORARY: [&str; 9] = [
+        "unable to open database file",
+        "database or disk is full",
+        "disk I/O error",
+        "database is locked",
+        "database table is locked",
+        "attempt to write a readonly database",
+        "authorization denied",
+        "access permission denied",
+        "out of memory",
+    ];
+    TEMPORARY.iter().any(|text| error_text.contains(text))
+}
+
 fn validate_msg_id(field: &str, msg_id: &[u8]) -> Result<(), CoreError> {
     if msg_id.len() != MESSAGE_ID_LEN {
         return Err(CoreError::Malformed(format!(
@@ -21918,5 +21946,75 @@ mod tests {
             .insert_message(msg(b"chat", b"sender", 1, "still works"))
             .unwrap());
         assert_eq!(store.messages_for_chat(b"chat".to_vec()).unwrap().len(), 1);
+    }
+
+    // --- Which failed opens may set the database aside ----------------------
+
+    fn open_error(path: &std::path::Path) -> String {
+        match MessageStore::open(path.to_string_lossy().into_owned()) {
+            Ok(_) => panic!("open should have failed"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_damaged_database_is_not_a_temporary_open_failure() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("cruisemesh-damaged-{unique}.sqlite"));
+        std::fs::write(&path, vec![0x5A; 8192]).unwrap();
+        let error = open_error(&path);
+        assert!(!store_open_failure_is_temporary(error.clone()), "{error}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_unreachable_or_locked_database_is_a_temporary_open_failure() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cruisemesh-unreachable-{unique}"));
+        // The parent directory does not exist, so SQLite cannot open a file
+        // there at all: the same CANTOPEN a still-locked phone produces.
+        let error = open_error(&dir.join("messages.sqlite"));
+        assert!(store_open_failure_is_temporary(error.clone()), "{error}");
+
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("messages.sqlite");
+        drop(MessageStore::open(path.to_string_lossy().into_owned()).unwrap());
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        // Asked through a bare connection rather than `open`, whose own
+        // five-second busy timeout would only slow this down.
+        let waiter = Connection::open(&path).unwrap();
+        waiter.pragma_update(None, "busy_timeout", 0).unwrap();
+        let error = store_err(waiter.execute_batch("BEGIN IMMEDIATE").unwrap_err()).to_string();
+        assert!(store_open_failure_is_temporary(error.clone()), "{error}");
+        drop(waiter);
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_conditions_are_temporary_open_failures() {
+        for code in [
+            rusqlite::ffi::SQLITE_FULL,
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_CANTOPEN,
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_READONLY,
+        ] {
+            let text = unsafe { std::ffi::CStr::from_ptr(rusqlite::ffi::sqlite3_errstr(code)) };
+            let text = text.to_string_lossy().into_owned();
+            assert!(store_open_failure_is_temporary(text.clone()), "{text}");
+        }
+        for code in [rusqlite::ffi::SQLITE_CORRUPT, rusqlite::ffi::SQLITE_NOTADB] {
+            let text = unsafe { std::ffi::CStr::from_ptr(rusqlite::ffi::sqlite3_errstr(code)) };
+            let text = text.to_string_lossy().into_owned();
+            assert!(!store_open_failure_is_temporary(text.clone()), "{text}");
+        }
     }
 }
