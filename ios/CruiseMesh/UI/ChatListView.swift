@@ -102,6 +102,8 @@ struct ChatListView: View {
     /// reload so a dismissal in the friend-added sheet clears it here too.
     @State private var showAirplaneHint = AirplaneDemoHintStore.shouldShow()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     private var connectivityWarning: ConnectivityWarning? {
         if bluetooth.isAuthorizationBlocked {
@@ -191,9 +193,7 @@ struct ChatListView: View {
                         // Rows rather than part of the pinned inset: at large
                         // text sizes and in landscape the pinned cards took
                         // the whole screen and left no room for the chats.
-                        homeCards
-                            .listRowSeparator(.hidden)
-                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                        if !showsChatsFirst { homeCardRows }
                         ForEach(summaries) { summary in
                             NavigationLink(value: route(for: summary)) {
                                 ChatRowView(
@@ -221,6 +221,7 @@ struct ChatListView: View {
                                 }
                             }
                         }
+                        if showsChatsFirst { homeCardRows }
                     }
                     .listStyle(.plain)
                 }
@@ -489,6 +490,18 @@ struct ChatListView: View {
             }
         }
         .accessibilityIdentifier("screen.chat-list")
+    }
+
+    /// With this little room the cards alone fill the screen, and the chats
+    /// are what people came for.
+    private var showsChatsFirst: Bool {
+        dynamicTypeSize.isAccessibilitySize || verticalSizeClass == .compact
+    }
+
+    private var homeCardRows: some View {
+        homeCards
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
     }
 
     /// Setup prompts that scroll away with the chats.
