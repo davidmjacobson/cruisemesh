@@ -171,6 +171,12 @@ final class GroupSender {
             sentAtMs: timestamp
         )
         ChatEvents.notifyChatChanged(authored.message.chatId)
+        NewMail.noteGroup(
+            groupId: authored.message.chatId,
+            memberUserIds: group.memberUserIds,
+            ownUserId: identity.userId,
+            lamport: authored.message.lamport
+        )
         publishGroupFrame(label: label, authored: authored)
         return .stored
     }

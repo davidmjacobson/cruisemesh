@@ -70,6 +70,28 @@ enum SprayPolicy {
         )
     }
 
+    /// Somebody wrote to this peer in `chatId`; see `NewMail`.
+    static func noteNewMail(
+        peerUserId: Data,
+        chatId: Data,
+        afterLamport: UInt64,
+        nowMs: Int64 = SprayPolicy.nowMs
+    ) {
+        core.noteNewMail(
+            peerKey: UserIdHex.encode(peerUserId), chatId: chatId, afterLamport: afterLamport, nowMs: nowMs
+        )
+    }
+
+    /// What to hand this peer although its exchange is held back. Taking it
+    /// forgets it.
+    static func takeNewMail(
+        peerUserId: Data,
+        address: String,
+        nowMs: Int64 = SprayPolicy.nowMs
+    ) -> [CoreNewMail] {
+        core.takeNewMail(peerKey: UserIdHex.encode(peerUserId), linkKey: address, nowMs: nowMs)
+    }
+
     /// A plan is built; which of its lanes go on the radio?
     ///
     /// Per lane, not per plan: the recorded shape was an invariant authored set
