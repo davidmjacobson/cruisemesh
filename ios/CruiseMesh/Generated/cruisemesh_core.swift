@@ -3973,6 +3973,21 @@ public protocol CoreSprayPolicyProtocol : AnyObject {
     func noteLinkClosed(linkKey: String, nowMs: Int64) 
     
     /**
+     * The person using this device wrote something for this peer.
+     *
+     * The cadence gate exists because a reconnect on its own says nothing new,
+     * and holds the whole exchange for up to a minute. A message written since
+     * the last exchange *is* new, and two people passing in a corridor may not
+     * have that minute. So the mail is remembered here and handed over by
+     * [`Self::take_new_mail`] on the next reconnect the gate holds back.
+     *
+     * Call it for what a person sends, never for profile, endpoint or receipt
+     * traffic: what keeps this from reopening issue #280 is that each entry
+     * costs somebody a tap on Send.
+     */
+    func noteNewMail(peerKey: String, chatId: Data, afterLamport: UInt64, nowMs: Int64) 
+    
+    /**
      * Evidence that sprays toward this peer are achieving something: a
      * receipt consumed from it, or carried copies it confirmed holding.
      *
@@ -3989,6 +4004,17 @@ public protocol CoreSprayPolicyProtocol : AnyObject {
      * Diagnostics and tests.
      */
     func quietRounds(peerKey: String)  -> UInt32
+    
+    /**
+     * Mail to hand this peer now, although [`Self::may_spray`] refused the
+     * exchange. Empty when nothing was written since the last hand-over, which
+     * is what every reconnect of a flapping link gets.
+     *
+     * Taking it forgets it, so a flapping link cannot replay it; a caller that
+     * could not send must note it again. The cadence is neither consulted nor
+     * armed, and a link with no burst allowance left keeps its mail for later.
+     */
+    func takeNewMail(peerKey: String, linkKey: String, nowMs: Int64)  -> [CoreNewMail]
     
 }
 
@@ -4212,6 +4238,29 @@ open func noteLinkClosed(linkKey: String, nowMs: Int64) {try! rustCall() {
 }
     
     /**
+     * The person using this device wrote something for this peer.
+     *
+     * The cadence gate exists because a reconnect on its own says nothing new,
+     * and holds the whole exchange for up to a minute. A message written since
+     * the last exchange *is* new, and two people passing in a corridor may not
+     * have that minute. So the mail is remembered here and handed over by
+     * [`Self::take_new_mail`] on the next reconnect the gate holds back.
+     *
+     * Call it for what a person sends, never for profile, endpoint or receipt
+     * traffic: what keeps this from reopening issue #280 is that each entry
+     * costs somebody a tap on Send.
+     */
+open func noteNewMail(peerKey: String, chatId: Data, afterLamport: UInt64, nowMs: Int64) {try! rustCall() {
+    uniffi_cruisemesh_core_fn_method_corespraypolicy_note_new_mail(self.uniffiClonePointer(),
+        FfiConverterString.lower(peerKey),
+        FfiConverterData.lower(chatId),
+        FfiConverterUInt64.lower(afterLamport),
+        FfiConverterInt64.lower(nowMs),$0
+    )
+}
+}
+    
+    /**
      * Evidence that sprays toward this peer are achieving something: a
      * receipt consumed from it, or carried copies it confirmed holding.
      *
@@ -4237,6 +4286,25 @@ open func quietRounds(peerKey: String) -> UInt32 {
     return try!  FfiConverterUInt32.lift(try! rustCall() {
     uniffi_cruisemesh_core_fn_method_corespraypolicy_quiet_rounds(self.uniffiClonePointer(),
         FfiConverterString.lower(peerKey),$0
+    )
+})
+}
+    
+    /**
+     * Mail to hand this peer now, although [`Self::may_spray`] refused the
+     * exchange. Empty when nothing was written since the last hand-over, which
+     * is what every reconnect of a flapping link gets.
+     *
+     * Taking it forgets it, so a flapping link cannot replay it; a caller that
+     * could not send must note it again. The cadence is neither consulted nor
+     * armed, and a link with no burst allowance left keeps its mail for later.
+     */
+open func takeNewMail(peerKey: String, linkKey: String, nowMs: Int64) -> [CoreNewMail] {
+    return try!  FfiConverterSequenceTypeCoreNewMail.lift(try! rustCall() {
+    uniffi_cruisemesh_core_fn_method_corespraypolicy_take_new_mail(self.uniffiClonePointer(),
+        FfiConverterString.lower(peerKey),
+        FfiConverterString.lower(linkKey),
+        FfiConverterInt64.lower(nowMs),$0
     )
 })
 }
@@ -20045,6 +20113,76 @@ public func FfiConverterTypeCoreMessageTarget_lift(_ buf: RustBuffer) throws -> 
 #endif
 public func FfiConverterTypeCoreMessageTarget_lower(_ value: CoreMessageTarget) -> RustBuffer {
     return FfiConverterTypeCoreMessageTarget.lower(value)
+}
+
+
+/**
+ * Where one chat's not-yet-handed-over mail starts: every envelope this
+ * device authored in `chat_id` above `after_lamport`.
+ */
+public struct CoreNewMail {
+    public var chatId: Data
+    public var afterLamport: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(chatId: Data, afterLamport: UInt64) {
+        self.chatId = chatId
+        self.afterLamport = afterLamport
+    }
+}
+
+
+
+extension CoreNewMail: Equatable, Hashable {
+    public static func ==(lhs: CoreNewMail, rhs: CoreNewMail) -> Bool {
+        if lhs.chatId != rhs.chatId {
+            return false
+        }
+        if lhs.afterLamport != rhs.afterLamport {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(chatId)
+        hasher.combine(afterLamport)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCoreNewMail: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CoreNewMail {
+        return
+            try CoreNewMail(
+                chatId: FfiConverterData.read(from: &buf), 
+                afterLamport: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CoreNewMail, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.chatId, into: &buf)
+        FfiConverterUInt64.write(value.afterLamport, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreNewMail_lift(_ buf: RustBuffer) throws -> CoreNewMail {
+    return try FfiConverterTypeCoreNewMail.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreNewMail_lower(_ value: CoreNewMail) -> RustBuffer {
+    return FfiConverterTypeCoreNewMail.lower(value)
 }
 
 
@@ -49354,6 +49492,31 @@ fileprivate struct FfiConverterSequenceTypeCoreMessageReceivedAt: FfiConverterRu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeCoreNewMail: FfiConverterRustBuffer {
+    typealias SwiftType = [CoreNewMail]
+
+    public static func write(_ value: [CoreNewMail], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCoreNewMail.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CoreNewMail] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CoreNewMail]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCoreNewMail.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeCorePersonHealthInput: FfiConverterRustBuffer {
     typealias SwiftType = [CorePersonHealthInput]
 
@@ -58737,10 +58900,16 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_method_corespraypolicy_note_link_closed() != 17327) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_cruisemesh_core_checksum_method_corespraypolicy_note_new_mail() != 24033) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_cruisemesh_core_checksum_method_corespraypolicy_note_receipt_progress() != 38513) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_corespraypolicy_quiet_rounds() != 64566) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_cruisemesh_core_checksum_method_corespraypolicy_take_new_mail() != 4063) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_lannoisesession_decrypt_record() != 12115) {
