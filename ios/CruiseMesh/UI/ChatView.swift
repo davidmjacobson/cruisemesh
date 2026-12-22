@@ -834,7 +834,7 @@ private struct MessageBubbleView: View {
         HStack {
             if isOwn { Spacer(minLength: 40) }
             VStack(alignment: isOwn ? .trailing : .leading, spacing: 4) {
-                VStack(alignment: .leading, spacing: 6) {
+                ChatBubbleLayout(spacing: 6) {
                     if let quoted {
                         QuotedMessageBlock(
                             preview: quoted,
@@ -848,7 +848,6 @@ private struct MessageBubbleView: View {
                     content
                     if grouping.showTimestamp || tick != nil {
                         HStack(spacing: 5) {
-                            Spacer(minLength: 0)
                             if grouping.showTimestamp {
                                 Text(timeLabel)
                                     .font(.caption2)
@@ -860,6 +859,7 @@ private struct MessageBubbleView: View {
                                 SignalTickView(status: tick, tint: isOwn ? .white : .secondary)
                             }
                         }
+                        .chatBubbleFooter()
                     }
                 }
                 .padding(10)
@@ -1071,6 +1071,13 @@ struct ComposerReachNotice: View {
         if let text {
             Text(text)
                 .font(.caption)
+                // This line never scrolls, so at the largest text sizes it
+                // took a third of the chat and was still cut off. Stop it
+                // growing there, always show all of it, and offer the full
+                // size on a long press as system bars do.
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityShowsLargeContentViewer { Text(text) }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)

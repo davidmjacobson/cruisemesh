@@ -1958,12 +1958,13 @@ fun MessageBubbleVisual(
                     }
                 }
                 if (showTimestamp || tick != null) {
+                    // Aligned, not `fillMaxWidth()`: filling stretches the
+                    // bubble to its limit even for a one-word message.
                     Row(
                         modifier = Modifier
-                            .fillMaxWidth()
+                            .align(Alignment.End)
                             .padding(top = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.End,
                     ) {
                         if (showTimestamp) {
                             Text(

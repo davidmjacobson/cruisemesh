@@ -703,7 +703,7 @@ private struct GroupMessageRow: View {
                             .foregroundStyle(contactColor)
                             .padding(.leading, 6)
                     }
-                    VStack(alignment: .leading, spacing: 6) {
+                    ChatBubbleLayout(spacing: 6) {
                         if let quoted {
                             QuotedMessageBlock(
                                 preview: quoted,
@@ -748,7 +748,6 @@ private struct GroupMessageRow: View {
                             )
                         }
                         HStack(spacing: 5) {
-                            Spacer(minLength: 0)
                             Text(timeLabel)
                                 .font(.caption2)
                                 .foregroundStyle(
@@ -758,6 +757,7 @@ private struct GroupMessageRow: View {
                                 SignalTickView(status: tick, tint: .white)
                             }
                         }
+                        .chatBubbleFooter()
                     }
                         .padding(10)
                         // Same as ChatView: composite the translucent contact
