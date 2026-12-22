@@ -435,7 +435,10 @@ Four decisions carry that, all in `core/src/spray_policy.rs`:
   exchange window our own spray opened, and the maintenance tick each wait out
   an interval. Core classifies first contact from its own record, so a shell
   that labels every reconnect as a fresh encounter is silently downgraded
-  rather than believed.
+  rather than believed. The one thing a held-back reconnect still carries is
+  mail somebody wrote for that peer since the last hand-over (`note_new_mail`,
+  `take_new_mail`): each entry is handed over once and is charged to the link,
+  so churn on its own earns nothing.
 - **Identical-set suppression, per lane.** Core digests the `msg_id` set each
   of the three lanes advertises — foreign carry, own outbound, own receipts —
   and decides each on its own. The union would be the wrong unit: the recorded
