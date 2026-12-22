@@ -3,6 +3,7 @@ package com.cruisemesh.app
 import android.content.Context
 import android.util.Log
 import com.cruisemesh.app.identity.AccountNotices
+import com.cruisemesh.app.identity.OnboardingStore
 import java.io.File
 import uniffi.cruisemesh_core.MessageStore
 import uniffi.cruisemesh_core.storeOpenFailureIsTemporary
@@ -21,10 +22,13 @@ object AppStore {
      */
     fun get(context: Context): MessageStore =
         instance ?: synchronized(this) {
-            instance ?: openMessageStore(
-                file = context.applicationContext.filesDir.resolve("cruisemesh.sqlite"),
-                onReset = { AccountNotices.markHistoryReset(context) },
-            ).also { instance = it }
+            instance ?: run {
+                OnboardingStore.recordBeforeStoreIsCreated(context)
+                openMessageStore(
+                    file = context.applicationContext.filesDir.resolve("cruisemesh.sqlite"),
+                    onReset = { AccountNotices.markHistoryReset(context) },
+                )
+            }.also { instance = it }
         }
 }
 

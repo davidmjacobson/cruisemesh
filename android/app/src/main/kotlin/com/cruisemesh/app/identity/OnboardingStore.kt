@@ -21,6 +21,18 @@ object OnboardingStore {
     }
 
     /**
+     * Settles [isCompleted] before the message store is opened, since opening
+     * it creates the very file that marks an install from before this flag. A
+     * new phone would otherwise be taken for one of those and never be shown
+     * onboarding.
+     */
+    fun recordBeforeStoreIsCreated(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.contains(PREF_COMPLETED)) return
+        prefs.edit().putBoolean(PREF_COMPLETED, isCompleted(context)).persist(durable = true)
+    }
+
+    /**
      * @param durable when the caller is about to exit the process (restore),
      *   write synchronously so the flag cannot be lost in flight.
      */
