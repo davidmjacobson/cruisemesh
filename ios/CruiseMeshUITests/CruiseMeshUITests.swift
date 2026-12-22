@@ -108,6 +108,32 @@ final class CruiseMeshUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Restore from backup"].isHittable)
     }
 
+    /// The setup cards used to be pinned above the chats, and in landscape or
+    /// at large text sizes they left no room for a single row.
+    func testChatsStayReachableBelowTheSetupCardsInLandscape() {
+        launch(scenario: "chat")
+        XCTAssertTrue(element("screen.chat-list").waitForExistence(timeout: Self.uiTimeout))
+        attachScreenshot(named: "Home-portrait")
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let bob = app.staticTexts["Bob"].firstMatch
+        XCTAssertTrue(scrollUntilHittable(bob), "The chat never came into view")
+        attachScreenshot(named: "Home-landscape")
+        openChat(named: "Bob")
+        attachScreenshot(named: "Chat-landscape")
+    }
+
+    /// With no suggestions to show, adding somebody comes first.
+    func testFriendsLeadsWithAWayToAddSomebody() {
+        launch(scenario: "home-empty")
+        assertUsableHome()
+        attachScreenshot(named: "Home-empty")
+        app.buttons["Add a friend"].tap()
+        XCTAssertTrue(element("screen.friends").waitForExistence(timeout: Self.uiTimeout))
+        attachScreenshot(named: "Friends")
+        XCTAssertTrue(app.buttons["Scan friend QR"].isHittable)
+    }
+
     func testNewGroupMemberSelectionAnnouncesItsState() {
         launch(scenario: "chat")
         XCTAssertTrue(element("screen.chat-list").waitForExistence(timeout: 10))

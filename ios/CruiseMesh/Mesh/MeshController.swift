@@ -816,6 +816,7 @@ final class MeshController: ObservableObject, @unchecked Sendable {
             receiptType: ReceiptType.read,
             throughLamport: through
         )
+        AppBadge.refresh()
         _ = queueOutgoingReceiptForRelay(
             identity: identity,
             contact: contact,
@@ -852,6 +853,7 @@ final class MeshController: ObservableObject, @unchecked Sendable {
             )
             emitGroupReceiptsToAuthor(group: group, authorUserId: senderUserId, identity: identity)
         }
+        AppBadge.refresh()
     }
 
     // MARK: - Frames

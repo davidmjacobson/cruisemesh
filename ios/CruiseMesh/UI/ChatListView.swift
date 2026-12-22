@@ -90,7 +90,8 @@ struct ChatListView: View {
     @State private var showStoreRecoveryNotice = false
     @State private var ownCloneWarning = false
     @State private var pendingDeleteSummary: ChatSummary?
-    @State private var path = NavigationPath()
+    @State private var path: [ChatRoute] = []
+    @State private var showReplacedAccountNotice = ReplacedAccountNoticeStore.isPending()
     @AppStorage("hideBluetoothAudioWarning") private var hideBluetoothAudioWarning = false
     @StateObject private var sailChecklist = SailChecklistModel()
     @State private var showSailChecklist = false
@@ -113,9 +114,11 @@ struct ChatListView: View {
         }
         if bluetooth.isRadioOff {
             return ConnectivityWarning(
-                title: "Bluetooth is off",
-                body: "CruiseMesh needs Bluetooth on to find nearby phones and deliver messages. Turn it on to use the mesh.",
-                actionLabel: "Open Settings",
+                title: String(localized: "Bluetooth is off"),
+                body: String(
+                    localized: "Turn it on in Control Center so CruiseMesh can find phones near you. It can stay on in airplane mode. Friends on the same Wi-Fi can still reach you."
+                ),
+                actionLabel: String(localized: "Open Settings"),
                 severity: .blocking
             )
         }
@@ -159,47 +162,63 @@ struct ChatListView: View {
         NavigationStack(path: $path) {
             SwiftUI.Group {
                 if summaries.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "bubble.left.and.bubble.right")
-                            .font(.system(size: 44))
-                            .foregroundStyle(.secondary)
-                        Text("All quiet on deck")
-                            .font(.title2.weight(.semibold))
-                        Text("Add a friend to start messaging over Bluetooth — no Wi-Fi needed.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 32)
-                        Button("Add a friend") { showFriends = true }
-                            .buttonStyle(.borderedProminent)
-                            .padding(.top, 6)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    List(summaries) { summary in
-                        NavigationLink(value: route(for: summary)) {
-                            ChatRowView(
-                                summary: summary,
-                                ownUserId: identity.userId,
-                                reachability: summary.isGroup ? nil : connectivity.level(
-                                    for: summary.chatId,
-                                    nowMs: connectivityClock.nowMs
-                                )
-                            )
-                        }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(role: .destructive) {
-                                pendingDeleteSummary = summary
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
-                            if summary.unreadCount > 0 {
-                                Button {
-                                    markRead(summary)
-                                } label: {
-                                    Label("Mark as read", systemImage: "envelope.open")
+                    GeometryReader { geo in
+                        ScrollView {
+                            VStack(spacing: 24) {
+                                VStack(spacing: 12) {
+                                    Image(systemName: "bubble.left.and.bubble.right")
+                                        .font(.system(size: 44))
+                                        .foregroundStyle(.secondary)
+                                    Text("All quiet on deck")
+                                        .font(.title2.weight(.semibold))
+                                    Text("Add a friend to start messaging over Bluetooth — no Wi-Fi needed.")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 32)
+                                    Button("Add a friend") { showFriends = true }
+                                        .buttonStyle(.borderedProminent)
+                                        .padding(.top, 6)
                                 }
-                                .tint(.blue)
+                                homeCards
+                            }
+                            .padding(.vertical, 24)
+                            .frame(maxWidth: .infinity, minHeight: geo.size.height)
+                        }
+                    }
+                } else {
+                    List {
+                        // Rows rather than part of the pinned inset: at large
+                        // text sizes and in landscape the pinned cards took
+                        // the whole screen and left no room for the chats.
+                        homeCards
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                        ForEach(summaries) { summary in
+                            NavigationLink(value: route(for: summary)) {
+                                ChatRowView(
+                                    summary: summary,
+                                    ownUserId: identity.userId,
+                                    reachability: summary.isGroup ? nil : connectivity.level(
+                                        for: summary.chatId,
+                                        nowMs: connectivityClock.nowMs
+                                    )
+                                )
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    pendingDeleteSummary = summary
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                                if summary.unreadCount > 0 {
+                                    Button {
+                                        markRead(summary)
+                                    } label: {
+                                        Label("Mark as read", systemImage: "envelope.open")
+                                    }
+                                    .tint(.blue)
+                                }
                             }
                         }
                     }
@@ -211,13 +230,16 @@ struct ChatListView: View {
                 switch route {
                 case .contact(let userId):
                     if let contact = try? AppStore.get().getContact(userId: userId) {
-                        ChatView(contact: contact, identity: identity)
+                        // A notification can replace one chat with another at
+                        // the same depth; without its own identity the screen
+                        // would keep the previous chat's draft and messages.
+                        ChatView(contact: contact, identity: identity).id(userId)
                     } else {
                         MissingConversationView(kind: .contact)
                     }
                 case .group(let groupId):
                     if let group = try? AppStore.get().getGroup(groupId: groupId) {
-                        GroupChatView(group: group, identity: identity)
+                        GroupChatView(group: group, identity: identity).id(groupId)
                     } else {
                         MissingConversationView(kind: .group)
                     }
@@ -274,6 +296,23 @@ struct ChatListView: View {
                         .padding(10)
                         .background(Color.orange.opacity(0.16))
                     }
+                    if showReplacedAccountNotice {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("This phone has a new CruiseMesh account")
+                                .font(.subheadline.weight(.semibold))
+                            Text("Your messages came across from your old phone, but your account can't. Friends need to add you again before you can message each other.")
+                                .font(.caption)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button("Dismiss") {
+                                ReplacedAccountNoticeStore.dismiss()
+                                showReplacedAccountNotice = false
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(Color.orange.opacity(0.16))
+                    }
                     if ownCloneWarning {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Another phone is using your CruiseMesh backup")
@@ -318,34 +357,6 @@ struct ChatListView: View {
                                 bluetoothAudioWarningDismissed = true
                             } : nil
                         )
-                    }
-                    // hasLoaded keeps a cold launch from flashing the card
-                    // before the first real read (notification callback
-                    // included) has landed.
-                    if sailChecklist.hasLoaded, SailChecklistCard.isVisible(
-                        report: sailChecklist.report,
-                        dismissed: sailCardDismissed
-                    ) {
-                        SailChecklistCardView(
-                            report: sailChecklist.report,
-                            onOpen: { showSailChecklist = true },
-                            onDismiss: {
-                                SailChecklistCardStore.dismiss()
-                                sailCardDismissed = true
-                            }
-                        )
-                    }
-                    // The surface where the first friend actually turns up.
-                    // The friend-added sheet offers the same card first, but
-                    // that sheet is gone in a second if somebody swipes it;
-                    // this is where the hint waits until it is read.
-                    if showAirplaneHint, hasContacts {
-                        AirplaneDemoHint {
-                            AirplaneDemoHintStore.markShown()
-                            showAirplaneHint = false
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.top, 6)
                     }
                     MeshStatusPill {
                         if bluetooth.isAuthorizationBlocked || bluetooth.isRadioOff {
@@ -417,10 +428,14 @@ struct ChatListView: View {
                 // The same events that reload the list recompute the card, so
                 // the offline-test step ticks the moment the airplane-mode
                 // message lands instead of on the next resume.
-                cancellable = ChatEvents.subject.sink { _ in
-                    reload()
-                    sailChecklist.refresh()
-                }
+                // Joining a mesh delivers messages in bursts of dozens, and
+                // one reload covers all of them.
+                cancellable = ChatEvents.subject
+                    .throttle(for: .milliseconds(250), scheduler: DispatchQueue.main, latest: true)
+                    .sink { _ in
+                        reload()
+                        sailChecklist.refresh()
+                    }
                 appModel.startMeshIfEnabled()
                 if AppStore.consumeRecoveryNotice() { showStoreRecoveryNotice = true }
                 if !UITestConfiguration.isEnabled && !publishedFriendDirectory {
@@ -457,8 +472,10 @@ struct ChatListView: View {
                 if card != nil { showShorePass = true }
             }
             .onReceive(NotificationOpenEvents.subject) { event in
-                let (chatId, isGroup) = event
-                path.append(isGroup ? ChatRoute.group(chatId) : ChatRoute.contact(chatId))
+                guard let (chatId, isGroup) = event else { return }
+                // Handled: this subject replays its last value.
+                NotificationOpenEvents.subject.send(nil)
+                openFromNotification(isGroup ? .group(chatId) : .contact(chatId))
             }
             .alert(item: $pendingDeleteSummary) { summary in
                 Alert(
@@ -474,6 +491,55 @@ struct ChatListView: View {
         .accessibilityIdentifier("screen.chat-list")
     }
 
+    /// Setup prompts that scroll away with the chats.
+    @ViewBuilder
+    private var homeCards: some View {
+        // hasLoaded keeps a cold launch from flashing the card
+        // before the first real read (notification callback
+        // included) has landed.
+        if sailChecklist.hasLoaded, SailChecklistCard.isVisible(
+            report: sailChecklist.report,
+            dismissed: sailCardDismissed
+        ) {
+            SailChecklistCardView(
+                report: sailChecklist.report,
+                onOpen: { showSailChecklist = true },
+                onDismiss: {
+                    SailChecklistCardStore.dismiss()
+                    sailCardDismissed = true
+                }
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        // The surface where the first friend actually turns up.
+        // The friend-added sheet offers the same card first, but
+        // that sheet is gone in a second if somebody swipes it;
+        // this is where the hint waits until it is read.
+        if showAirplaneHint, hasContacts {
+            AirplaneDemoHint {
+                AirplaneDemoHintStore.markShown()
+                showAirplaneHint = false
+            }
+        }
+    }
+
+    /// Shows the chat a notification named, whatever was open before: a sheet
+    /// would otherwise cover it, and stacking it on another chat would make
+    /// Back return there instead of to the list.
+    private func openFromNotification(_ route: ChatRoute) {
+        showFriends = false
+        showProfile = false
+        showNewGroup = false
+        showMeshHelp = false
+        showSettings = false
+        showConnectionDetails = false
+        showShorePass = false
+        showHelp = false
+        showSailChecklist = false
+        guard path != [route] else { return }
+        path = [route]
+    }
+
     private func route(for summary: ChatSummary) -> ChatRoute {
         summary.isGroup ? .group(summary.chatId) : .contact(summary.chatId)
     }
@@ -487,6 +553,7 @@ struct ChatListView: View {
             FriendDirectorySender.queueToAllContacts(store: AppStore.get(), identity: identity)
             MeshController.shared.contactListChanged()
         }
+        ChatEvents.notifyChatChanged(summary.chatId)
         reload()
     }
 
@@ -510,59 +577,47 @@ struct ChatListView: View {
         reload()
     }
 
+    private func unreadCount(chatId: Data, store: MessageStore) -> Int {
+        Int((try? store.semanticUnreadCount(chatId: chatId, ownUserId: identity.userId)) ?? 0)
+    }
+
     private func reload() {
         let store = AppStore.get()
         ownCloneWarning = (try? store.hasIdentityCloneWarning(userId: identity.userId)) ?? false
         let contacts = (try? store.listContacts()) ?? []
         hasContacts = !contacts.isEmpty
         showAirplaneHint = AirplaneDemoHintStore.shouldShow()
+        // `chatPreview` reads one row per chat. Loading each history to find
+        // its last message pulled every photo in it through memory, on the
+        // main thread, on every incoming message.
         let direct: [ChatSummary] = contacts.map { c in
-            let messages = (try? store.messagesForChat(chatId: c.userId)) ?? []
-            let readThrough = (try? store.receiptThrough(
-                chatId: c.userId,
-                senderUserId: identity.userId,
-                receiptType: ReceiptType.read
-            )) ?? 0
-            let deliveredThrough = (try? store.receiptThrough(
-                chatId: c.userId,
-                senderUserId: identity.userId,
-                receiptType: ReceiptType.delivered
-            )) ?? 0
-            let unread = (try? store.semanticUnreadCount(
-                chatId: c.userId,
-                ownUserId: identity.userId
-            )) ?? 0
+            let preview = try? store.chatPreview(chatId: c.userId, ownUserId: identity.userId)
             return ChatSummary(
                 chatId: c.userId,
                 title: coreContactDisplayName(contact: c),
                 isGroup: false,
                 contact: c,
                 group: nil,
-                lastMessage: ChatListLogic.lastVisibleMessage(messages),
-                unreadCount: Int(unread),
-                ownDeliveredThrough: deliveredThrough,
-                ownReadThrough: readThrough,
-                avatarData: (try? store.contactAvatar(userId: c.userId)) ?? nil,
+                lastMessage: preview?.lastMessage,
+                unreadCount: unreadCount(chatId: c.userId, store: store),
+                ownDeliveredThrough: preview?.ownDeliveredThrough ?? 0,
+                ownReadThrough: preview?.ownReadThrough ?? 0,
+                avatarData: preview?.avatarBytes,
                 draft: DraftStore.load(chatId: c.userId),
                 isMuted: ChatMuteStore.isMuted(c.userId)
             )
         }
         let groups = (try? store.listGroups()) ?? []
         let groupSummaries: [ChatSummary] = groups.map { g in
-            let messages = (try? store.messagesForChat(chatId: g.id)) ?? []
             let preview = try? store.chatPreview(chatId: g.id, ownUserId: identity.userId)
-            let unread = (try? store.semanticUnreadCount(
-                chatId: g.id,
-                ownUserId: identity.userId
-            )) ?? 0
             return ChatSummary(
                 chatId: g.id,
                 title: g.name,
                 isGroup: true,
                 contact: nil,
                 group: g,
-                lastMessage: ChatListLogic.lastVisibleMessage(messages),
-                unreadCount: Int(unread),
+                lastMessage: preview?.lastMessage,
+                unreadCount: unreadCount(chatId: g.id, store: store),
                 ownDeliveredThrough: preview?.ownDeliveredThrough ?? 0,
                 ownReadThrough: preview?.ownReadThrough ?? 0,
                 avatarData: nil,
