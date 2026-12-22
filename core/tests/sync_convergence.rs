@@ -1300,9 +1300,9 @@ impl Fleet {
 
         for chat in &chats {
             let reference = message_set(&self.nodes[0].store, chat);
-            for device in 1..devices {
+            for (device, node) in self.nodes.iter().enumerate().skip(1) {
                 assert_eq!(
-                    message_set(&self.nodes[device].store, chat),
+                    message_set(&node.store, chat),
                     reference,
                     "seed {seed}: device {device} holds a different history \
                      than device 0"
@@ -1317,10 +1317,9 @@ impl Fleet {
                         .store
                         .outgoing_receipt_through(chat.clone(), sender.clone(), receipt_type)
                         .expect("watermark");
-                    for device in 1..devices {
+                    for (device, node) in self.nodes.iter().enumerate().skip(1) {
                         assert_eq!(
-                            self.nodes[device]
-                                .store
+                            node.store
                                 .outgoing_receipt_through(
                                     chat.clone(),
                                     sender.clone(),
@@ -1336,27 +1335,27 @@ impl Fleet {
         }
 
         let reference = contact_set(&self.nodes[0].store);
-        for device in 1..devices {
+        for (device, node) in self.nodes.iter().enumerate().skip(1) {
             assert_eq!(
-                contact_set(&self.nodes[device].store),
+                contact_set(&node.store),
                 reference,
                 "seed {seed}: device {device} knows a different set of people"
             );
         }
 
         let reference = group_set(&self.nodes[0].store);
-        for device in 1..devices {
+        for (device, node) in self.nodes.iter().enumerate().skip(1) {
             assert_eq!(
-                group_set(&self.nodes[device].store),
+                group_set(&node.store),
                 reference,
                 "seed {seed}: device {device} holds a different set of groups"
             );
         }
 
         let reference = settings_map(&self.nodes[0].store);
-        for device in 1..devices {
+        for (device, node) in self.nodes.iter().enumerate().skip(1) {
             assert_eq!(
-                settings_map(&self.nodes[device].store),
+                settings_map(&node.store),
                 reference,
                 "seed {seed}: shared settings diverged on device {device}"
             );
