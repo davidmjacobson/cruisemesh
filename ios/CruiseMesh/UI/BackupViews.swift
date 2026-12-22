@@ -274,24 +274,26 @@ struct BackupRestoreView: View {
             .navigationDestination(isPresented: linkPresented) {
                 // The person id read out of the `.cmbak`, handed to the ceremony
                 // so core can refuse a code shown by anybody else's phone.
-                // `loadOrCreate`, because this is a fresh install being adopted
-                // and it needs keys of its own to talk with. The person root
+                // This phone's own identity, because this is a fresh install being
+                // adopted and it needs keys of its own to talk with. The person root
                 // inside the backup is never adopted here — §14.2 keeps it in the
                 // `.cmbak`, and `LinkSession` says why a linked phone is a reader.
-                AddDeviceView(
-                    identity: IdentityStore.loadOrCreate(),
-                    role: .newDevice,
-                    expectedPersonId: linkPersonId,
-                    // A run that did not adopt this phone leaves the restore
-                    // screen exactly as it found it -- `AddDeviceView` pops
-                    // itself and the file the person opened is still there.
-                    // Until this changed, every ending marked first-run setup
-                    // complete, a ceremony that failed included.
-                    onLinked: {
-                        onAdopted()
-                        dismiss()
-                    }
-                )
+                if let identity = IdentityStore.load() {
+                    AddDeviceView(
+                        identity: identity,
+                        role: .newDevice,
+                        expectedPersonId: linkPersonId,
+                        // A run that did not adopt this phone leaves the restore
+                        // screen exactly as it found it -- `AddDeviceView` pops
+                        // itself and the file the person opened is still there.
+                        // Until this changed, every ending marked first-run setup
+                        // complete, a ceremony that failed included.
+                        onLinked: {
+                            onAdopted()
+                            dismiss()
+                        }
+                    )
+                }
             }
         }
     }

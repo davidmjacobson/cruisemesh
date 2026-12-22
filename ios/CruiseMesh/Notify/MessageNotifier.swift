@@ -166,6 +166,43 @@ enum MessageNotifier {
     }
 }
 
+/// The chat a tapped notification asks for, held until the chat list takes it.
+/// A tap can be what launches the app, and then it arrives before there is a
+/// list to hear it.
 enum NotificationOpenEvents {
-    static let subject = PassthroughSubject<(Data, Bool), Never>()
+    static let subject = CurrentValueSubject<(Data, Bool)?, Never>(nil)
+}
+
+/// The unread count on the app icon, which is the only sign of a message once
+/// its banner has gone.
+enum AppBadge {
+    private static let queue = DispatchQueue(label: "com.cruisemesh.badge", qos: .utility)
+    private static var subscription: AnyCancellable?
+    private static let requests = PassthroughSubject<Void, Never>()
+
+    /// For changes no chat event announces, such as opening a chat.
+    static func refresh() { requests.send(()) }
+
+    /// Main thread only. Safe to call again.
+    static func start(ownUserId: Data) {
+        guard subscription == nil, !UITestConfiguration.isEnabled else { return }
+        subscription = ChatEvents.subject
+            .map { _ in () }
+            .merge(with: requests)
+            .prepend(())
+            .throttle(for: .milliseconds(500), scheduler: queue, latest: true)
+            .sink {
+                let count = unreadTotal(store: AppStore.get(), ownUserId: ownUserId)
+                UNUserNotificationCenter.current().setBadgeCount(count)
+            }
+    }
+
+    /// Muted chats are left out: they asked not to be noticed.
+    static func unreadTotal(store: MessageStore, ownUserId: Data) -> Int {
+        let chats = ((try? store.listContacts()) ?? []).map(\.userId)
+            + ((try? store.listGroups()) ?? []).map(\.id)
+        return chats.filter { !ChatMuteStore.isMuted($0) }.reduce(0) { total, chatId in
+            total + Int((try? store.semanticUnreadCount(chatId: chatId, ownUserId: ownUserId)) ?? 0)
+        }
+    }
 }

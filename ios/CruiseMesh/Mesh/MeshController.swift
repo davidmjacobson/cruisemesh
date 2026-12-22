@@ -816,6 +816,7 @@ final class MeshController: ObservableObject, @unchecked Sendable {
             receiptType: ReceiptType.read,
             throughLamport: through
         )
+        AppBadge.refresh()
         _ = queueOutgoingReceiptForRelay(
             identity: identity,
             contact: contact,
@@ -852,6 +853,7 @@ final class MeshController: ObservableObject, @unchecked Sendable {
             )
             emitGroupReceiptsToAuthor(group: group, authorUserId: senderUserId, identity: identity)
         }
+        AppBadge.refresh()
     }
 
     // MARK: - Frames
@@ -1620,6 +1622,7 @@ final class MeshController: ObservableObject, @unchecked Sendable {
         )
         guard gate.allow else {
             log.info("Holding the HELLO burst for \(address, privacy: .public): retry in \(gate.retryAfterMs)ms")
+            NewMail.handOver(store: store, ownUserId: identity.userId, peerUserId: userId, address: address)
             rearmGatedSpray(peerUserId: userId, gate: gate)
             refreshNearby()
             return
@@ -1752,6 +1755,7 @@ final class MeshController: ObservableObject, @unchecked Sendable {
         )
         guard gate.allow else {
             log.info("Holding the resume burst for \(route.1, privacy: .public): retry in \(gate.retryAfterMs)ms")
+            NewMail.handOver(store: store, ownUserId: identity.userId, peerUserId: peerUserId, address: route.1)
             rearmGatedSpray(peerUserId: peerUserId, gate: gate)
             return
         }

@@ -1475,6 +1475,26 @@
         }
       }
     },
+    "CruiseMesh can't open your messages right now. Nothing has been deleted. If this phone is low on storage, free up some space, then try again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CruiseMesh can't open your messages right now. Nothing has been deleted. If this phone is low on storage, free up some space, then try again."
+          }
+        }
+      }
+    },
+    "CruiseMesh can't read your account right now. Nothing has been deleted. Restart this phone, then open CruiseMesh again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CruiseMesh can't read your account right now. Nothing has been deleted. Restart this phone, then open CruiseMesh again."
+          }
+        }
+      }
+    },
     "CruiseMesh doesn't have step-by-step help for this one yet. Open Troubleshooting & diagnostics, share diagnostics, and contact support.": {
       "localizations": {
         "en": {
@@ -1943,6 +1963,16 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "Neither phone has a Shore Pass, so messages only cross when you're near each other or on the same Wi-Fi. Either of you can set one up.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Neither phone has a Shore Pass, so messages only cross when you're near each other or on the same Wi-Fi. Either of you can set one up."
           }
         }
       }
@@ -3203,6 +3233,16 @@
         }
       }
     },
+    "This phone has a new CruiseMesh account": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This phone has a new CruiseMesh account"
+          }
+        }
+      }
+    },
     "This phone has no pass yet, so it can only link over Wi-Fi.": {
       "localizations": {
         "en": {
@@ -3263,6 +3303,16 @@
         }
       }
     },
+    "Turn it on in Control Center so CruiseMesh can find phones near you. It can stay on in airplane mode. Friends on the same Wi-Fi can still reach you.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn it on in Control Center so CruiseMesh can find phones near you. It can stay on in airplane mode. Friends on the same Wi-Fi can still reach you."
+          }
+        }
+      }
+    },
     "Unknown member": {
       "localizations": {
         "en": {
@@ -3279,6 +3329,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Undo"
+          }
+        }
+      }
+    },
+    "Unlock this phone to open your messages.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlock this phone to open your messages."
           }
         }
       }
@@ -5865,6 +5925,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Your family's Shore Pass storage is full. Space frees up as your friends collect their messages, so this usually clears on its own. If it lasts more than a day, contact support."
+          }
+        }
+      }
+    },
+    "Your messages came across from your old phone, but your account can't. Friends need to add you again before you can message each other.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your messages came across from your old phone, but your account can't. Friends need to add you again before you can message each other."
           }
         }
       }

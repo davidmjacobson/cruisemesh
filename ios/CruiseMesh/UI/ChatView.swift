@@ -562,7 +562,7 @@ struct ChatView: View {
             statusMessage = String(localized: "That voice message is too long to send. Try a shorter one.")
             return
         }
-        sender.sendAttachment(
+        let result = sender.sendAttachment(
             contact: contact,
             attachment: AttachmentPayload(
                 mediaType: .audio,
@@ -572,6 +572,10 @@ struct ChatView: View {
             ),
             replyToMsgId: replyingTo.flatMap { replyMetadata[replyMessageKey($0)]?.msgId }
         )
+        guard result == .stored else {
+            statusMessage = String(localized: "Could not save that voice message")
+            return
+        }
         replyingTo = nil
         reload()
     }
@@ -1055,11 +1059,11 @@ struct ComposerReachNotice: View {
         case .fine:
             return nil
         case .repliesCannotReachMe:
-            return "Your messages will reach \(contactName), but their replies only arrive when you're near each other. Set up a Shore Pass to get replies anywhere."
+            return "Your messages will reach \(contactName), but their replies only arrive when you're near each other or on the same Wi-Fi. Set up a Shore Pass to get replies anywhere."
         case .theyCannotBeReached:
-            return "Messages you send \(contactName) while you're apart wait in your family's Shore Pass mailbox until their phone picks them up. If their phone isn't set up with your pass, they'll wait until you're near each other."
+            return "Messages you send \(contactName) while you're apart wait in your family's Shore Pass mailbox until their phone picks them up. If their phone isn't set up with your pass, they'll wait until you're near each other or on the same Wi-Fi."
         case .neitherDirectionWorks:
-            return String(localized: "Neither phone has a Shore Pass, so messages only cross when you're near each other. Either of you can set one up.")
+            return String(localized: "Neither phone has a Shore Pass, so messages only cross when you're near each other or on the same Wi-Fi. Either of you can set one up.")
         }
     }
 

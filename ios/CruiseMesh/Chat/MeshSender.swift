@@ -112,6 +112,7 @@ final class RealMeshSender: MeshSender {
         // confirmation route can be measured on the cruise test.
         try? store.recordSentMetric(chatId: chatId, lamport: authored.message.lamport, sentAtMs: timestamp)
         ChatEvents.notifyChatChanged(chatId)
+        NewMail.noteDirect(contactUserId: contact.userId, acknowledgedThrough: delivered)
         RelaySyncEvents.requestSync()
         // A pending kind-3 friend card must reach the peer before the first
         // visible message, otherwise the message is stored as coming from an

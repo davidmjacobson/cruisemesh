@@ -23,9 +23,7 @@ final class AppModel: ObservableObject {
     /// an address, instead of staying a "not on Wi-Fi" refusal.
     @Published private(set) var lanLinkDecision: LanEndpointLinkDecision?
 
-    init() {
-        try? BackupService.installPendingRestoreIfNeeded()
-        let id = IdentityStore.loadOrCreate()
+    init(identity id: Identity) {
         UITestConfiguration.prepareFixtures(identity: id)
         self.identity = id
         self.displayName = ProfileStore.loadDisplayName()
@@ -42,6 +40,7 @@ final class AppModel: ObservableObject {
         }
         if !UITestConfiguration.isEnabled {
             MeshController.shared.configure(identity: id)
+            AppBadge.start(ownUserId: id.userId)
         }
         // `LanTransportDiagnostics` publishes on the main queue (see its
         // `publish`), so this lands on the main actor without a hop.
@@ -121,7 +120,16 @@ final class AppModel: ObservableObject {
         )
     }
 
+    /// The app left the screen. Asks iOS for a little longer, so a message
+    /// sent just before the phone went into a pocket still goes out.
+    func appEnteredBackground() {
+        guard !UITestConfiguration.isEnabled else { return }
+        AppBadge.refresh()
+        if meshEnabled { MeshBackgroundTime.hold() }
+    }
+
     func setAppForeground(_ foreground: Bool) {
+        if foreground { MeshBackgroundTime.release() }
         guard !UITestConfiguration.isEnabled else { return }
         MeshController.shared.setAppForeground(foreground)
     }

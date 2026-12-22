@@ -2,6 +2,29 @@ import CoreBluetooth
 import Foundation
 import os.log
 
+/// What a change of Bluetooth state means for the links this app holds.
+enum BleRadioChange: Equatable {
+    /// Not settled yet. State restoration runs before the first real state
+    /// arrives, so nothing it handed back may be thrown away here.
+    case undecided
+    case ready
+    /// Every link is gone. CoreBluetooth does not promise a disconnect
+    /// callback for each one, so the transport has to drop them itself.
+    /// `serviceLost` is true when the system also cleared the registered
+    /// service, which then has to be added again.
+    case linksLost(serviceLost: Bool)
+
+    init(_ state: CBManagerState) {
+        switch state {
+        case .poweredOn: self = .ready
+        case .poweredOff: self = .linksLost(serviceLost: false)
+        case .resetting, .unauthorized, .unsupported: self = .linksLost(serviceLost: true)
+        case .unknown: self = .undecided
+        @unknown default: self = .undecided
+        }
+    }
+}
+
 /// Dual-role BLE GATT transport (DESIGN.md §5.2) — central scan/connect + peripheral advertise.
 final class BleTransport: NSObject {
     private let log = Logger(subsystem: "com.cruisemesh", category: "BleTransport")
@@ -221,6 +244,16 @@ final class BleTransport: NSObject {
         log.info("Peripheral advertising CruiseMesh service")
     }
 
+    /// Key for a link another phone opened to this one.
+    ///
+    /// CoreBluetooth can give one phone the same identifier as a peripheral
+    /// and as a central, and two iPhones normally connect in both directions.
+    /// Sharing a key would let the two links overwrite each other's route,
+    /// drop both when either ends, and mix their fragments in one reassembler.
+    private static func incomingAddress(_ central: CBCentral) -> String {
+        "in:" + central.identifier.uuidString
+    }
+
     private func handleFragment(address: String, fragment: Data) {
         let reassembler = reassemblers[address] ?? FrameReassembler()
         reassemblers[address] = reassembler
@@ -245,6 +278,7 @@ final class BleTransport: NSObject {
             guard let self else { return }
             self.reconnectWorkItems.removeValue(forKey: address)
             guard self.running,
+                  self.central.state == .poweredOn,
                   self.peripheralsById[address] == nil,
                   peripheral.state == .disconnected else { return }
             self.peripheralsById[address] = peripheral
@@ -254,11 +288,51 @@ final class BleTransport: NSObject {
         reconnectWorkItems[address] = workItem
         queue.asyncAfter(deadline: .now() + .milliseconds(Int(delayMs)), execute: workItem)
     }
+
+    /// Bluetooth went away under this phone's outgoing links: airplane mode,
+    /// Control Center, a radio reset. Without this the old entries stay in
+    /// `peripheralsById`, where `didDiscover` reads them as "already
+    /// connected" and never reconnects, and the router keeps sending into
+    /// links that no longer exist.
+    private func dropCentralLinks() {
+        let lost = readyCentralAddresses
+        peripheralsById.removeAll()
+        writeChars.removeAll()
+        notifyChars.removeAll()
+        centralMtuPayload.removeAll()
+        pendingCentralWrites.removeAll()
+        readyCentralAddresses.removeAll()
+        reconnectWorkItems.values.forEach { $0.cancel() }
+        reconnectWorkItems.removeAll()
+        // Losing the radio says nothing about the peers, so nobody starts the
+        // next search serving a backoff for it.
+        backoff.clear()
+        for address in lost {
+            reassemblers.removeValue(forKey: address)
+            events.emit(.centralDisconnected(address: address))
+        }
+    }
+
+    /// The same for links other phones opened to this one.
+    private func dropPeripheralLinks() {
+        let lost = Array(subscribedCentrals.keys)
+        subscribedCentrals.removeAll()
+        peripheralMtuPayload.removeAll()
+        pendingPeripheralUpdates.removeAll()
+        for address in lost {
+            reassemblers.removeValue(forKey: address)
+            events.emit(.peripheralUnsubscribed(address: address))
+        }
+    }
 }
 
 extension BleTransport: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        if central.state == .poweredOn { startScanIfReady() }
+        switch BleRadioChange(central.state) {
+        case .undecided: break
+        case .ready: startScanIfReady()
+        case .linksLost: dropCentralLinks()
+        }
     }
 
     /// FI3: delivered on a background relaunch after jetsam/termination, for
@@ -350,7 +424,7 @@ extension BleTransport: CBCentralManagerDelegate {
         let address = peripheral.identifier.uuidString
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         peripheralsById.removeValue(forKey: address)
-        guard running else { return }
+        guard running, central.state == .poweredOn else { return }
         backoff.recordFailure(address: address, nowMs: now)
         scheduleReconnect(peripheral: peripheral, address: address, nowMs: now)
     }
@@ -366,8 +440,9 @@ extension BleTransport: CBCentralManagerDelegate {
         pendingCentralWrites.removeValue(forKey: address)
         readyCentralAddresses.remove(address)
         guard running else { return }
-        backoff.recordFailure(address: address, nowMs: now)
         events.emit(.centralDisconnected(address: address))
+        guard central.state == .poweredOn else { return }
+        backoff.recordFailure(address: address, nowMs: now)
         scheduleReconnect(peripheral: peripheral, address: address, nowMs: now)
     }
 }
@@ -438,7 +513,20 @@ extension BleTransport: CBPeripheralDelegate {
 
 extension BleTransport: CBPeripheralManagerDelegate {
     func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
-        if peripheral.state == .poweredOn { startAdvertisingIfReady() }
+        switch BleRadioChange(peripheral.state) {
+        case .undecided:
+            break
+        case .ready:
+            startAdvertisingIfReady()
+        case let .linksLost(serviceLost):
+            dropPeripheralLinks()
+            if serviceLost {
+                // `startAdvertisingIfReady` reads these as "the service is
+                // still registered", which is no longer true.
+                inboundChar = nil
+                outboundChar = nil
+            }
+        }
     }
 
     /// FI3: twin of `centralManager(_:willRestoreState:)` for the peripheral
@@ -467,7 +555,7 @@ extension BleTransport: CBPeripheralManagerDelegate {
                 } else if mutable.uuid == MeshConstants.outboundCharacteristicUUID {
                     outboundChar = mutable
                     for central in mutable.subscribedCentrals ?? [] {
-                        let address = central.identifier.uuidString
+                        let address = Self.incomingAddress(central)
                         subscribedCentrals[address] = central
                         reassemblers[address] = FrameReassembler()
                         peripheralMtuPayload[address] = max(20, central.maximumUpdateValueLength)
@@ -488,7 +576,7 @@ extension BleTransport: CBPeripheralManagerDelegate {
         central: CBCentral,
         didSubscribeTo characteristic: CBCharacteristic
     ) {
-        let address = central.identifier.uuidString
+        let address = Self.incomingAddress(central)
         subscribedCentrals[address] = central
         reassemblers[address] = FrameReassembler()
         peripheralMtuPayload[address] = max(20, central.maximumUpdateValueLength)
@@ -500,7 +588,7 @@ extension BleTransport: CBPeripheralManagerDelegate {
         central: CBCentral,
         didUnsubscribeFrom characteristic: CBCharacteristic
     ) {
-        let address = central.identifier.uuidString
+        let address = Self.incomingAddress(central)
         subscribedCentrals.removeValue(forKey: address)
         reassemblers.removeValue(forKey: address)
         peripheralMtuPayload.removeValue(forKey: address)
@@ -518,7 +606,7 @@ extension BleTransport: CBPeripheralManagerDelegate {
         guard let first = requests.first else { return }
         var allValid = true
         for request in requests {
-            let address = request.central.identifier.uuidString
+            let address = Self.incomingAddress(request.central)
             if let value = request.value {
                 handleFragment(address: address, fragment: value)
             } else {

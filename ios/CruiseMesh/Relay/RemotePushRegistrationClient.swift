@@ -49,9 +49,9 @@ enum RemotePushRegistrationClient {
     static func syncCurrentIfPossible() {
         guard TermsAcceptanceStore.isCurrentVersionAccepted(),
               OnboardingStore.isCompleted(),
-              let config = RelayConfigStore.load()
+              let config = RelayConfigStore.load(),
+              case let .success(identity) = AccountAccess.open()
         else { return }
-        let identity = IdentityStore.loadOrCreate()
         sync(config: config, ownUserId: identity.userId)
     }
 

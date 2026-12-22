@@ -2,6 +2,31 @@ import Foundation
 import Network
 import os.log
 
+/// When the listener and the Bonjour browser have to be built again.
+///
+/// iOS takes a suspended app's listening sockets away. Sometimes Network
+/// framework reports that as a failure on resume and sometimes it reports
+/// nothing, leaving a listener that looks ready and accepts nobody. Either way
+/// the phone drops off the ship's Wi-Fi for every friend until the app is
+/// relaunched, so both cases rebuild.
+enum LanRecovery {
+    /// Short absences (Control Center, a notification banner, a quick app
+    /// switch) do not suspend the process and leave the sockets alone.
+    static let rebuildAfterAwaySeconds: TimeInterval = 10
+
+    static func shouldRebuild(awaySeconds: TimeInterval) -> Bool {
+        // Negative means the clock was set back while away; ship time does
+        // that, and a needless rebuild costs far less than a dead listener.
+        awaySeconds >= rebuildAfterAwaySeconds || awaySeconds < 0
+    }
+
+    private static let retrySeconds = [1, 2, 5, 15, 30, 60]
+
+    static func retryDelaySeconds(attempt: Int) -> Int {
+        retrySeconds[min(max(attempt, 0), retrySeconds.count - 1)]
+    }
+}
+
 /// Opportunistic same-LAN transport using Bonjour, TCP, and the shared
 /// Rust-backed Noise XX session. Only accepted contacts become mesh links.
 final class LanTransport {
@@ -151,6 +176,11 @@ final class LanTransport {
     /// `lanDefaultTcpPort()`; see `scheduleDefaultPortRebind`.
     private var listeningOnFallbackPort = false
     private var defaultPortRebindWorkItem: DispatchWorkItem?
+    /// One pending attempt to replace a failed listener or browser.
+    private var recoveryWorkItem: DispatchWorkItem?
+    private var recoveryAttempts = 0
+    /// When the app last stopped being active; nil while it is.
+    private var inactiveSince: Date?
     /// Consecutive completed sweeps whose verdict was `.isolationSuspected`.
     /// A single congested sweep can look isolated (every probe timing out),
     /// so the planner is only told to back off to its cap once the verdict
@@ -188,6 +218,7 @@ final class LanTransport {
             guard let self, !started else { return }
             started = true
             self.foregroundActive = foregroundActive
+            inactiveSince = foregroundActive ? nil : Date()
             startListener(preferDefaultPort: true)
             startBrowser()
             startWifiPathMonitor()
@@ -216,8 +247,17 @@ final class LanTransport {
             guard let self else { return }
             foregroundActive = active
             if active {
+                let awaySeconds = inactiveSince.map { Date().timeIntervalSince($0) }
+                inactiveSince = nil
+                if started, let awaySeconds, LanRecovery.shouldRebuild(awaySeconds: awaySeconds) {
+                    rebuildListenerAndBrowser()
+                } else {
+                    recoveryAttempts = 0
+                    restoreMissingListenerAndBrowser()
+                }
                 scheduleAutomaticScan(after: .milliseconds(0))
             } else {
+                if inactiveSince == nil { inactiveSince = Date() }
                 automaticScanWorkItem?.cancel()
                 automaticScanWorkItem = nil
                 cancelRunningScan()
@@ -241,6 +281,9 @@ final class LanTransport {
             automaticScanWorkItem = nil
             defaultPortRebindWorkItem?.cancel()
             defaultPortRebindWorkItem = nil
+            recoveryWorkItem?.cancel()
+            recoveryWorkItem = nil
+            recoveryAttempts = 0
             listeningOnFallbackPort = false
             cancelRunningScan(updateDiagnostics: false)
             scanPlanner.onNetworkLost()
@@ -402,6 +445,51 @@ final class LanTransport {
         probe.start(queue: queue)
     }
 
+    /// Replaces both, whatever they claim about themselves. Live connections
+    /// are left alone: they have their own health check.
+    private func rebuildListenerAndBrowser() {
+        log.info("Rebuilding LAN discovery after time in the background")
+        recoveryAttempts = 0
+        browser?.cancel()
+        browser = nil
+        if let old = listener {
+            listener = nil
+            // The usual port is only free again once the old listener has
+            // finished closing.
+            old.stateUpdateHandler = { [weak self] state in
+                guard case .cancelled = state else { return }
+                self?.queue.async { self?.restoreMissingListenerAndBrowser() }
+            }
+            old.cancel()
+            startBrowser()
+            // In case that last callback never comes.
+            scheduleRecovery()
+        } else {
+            restoreMissingListenerAndBrowser()
+        }
+    }
+
+    private func restoreMissingListenerAndBrowser() {
+        guard started else { return }
+        recoveryWorkItem?.cancel()
+        recoveryWorkItem = nil
+        if listener == nil { startListener(preferDefaultPort: true) }
+        if browser == nil { startBrowser() }
+    }
+
+    private func scheduleRecovery() {
+        guard started, recoveryWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.recoveryWorkItem = nil
+            self.restoreMissingListenerAndBrowser()
+        }
+        recoveryWorkItem = work
+        let delay = LanRecovery.retryDelaySeconds(attempt: recoveryAttempts)
+        recoveryAttempts += 1
+        queue.asyncAfter(deadline: .now() + .seconds(delay), execute: work)
+    }
+
     private func startListener(preferDefaultPort: Bool) {
         guard started else { return }
         do {
@@ -445,6 +533,7 @@ final class LanTransport {
                 startListener(preferDefaultPort: false)
             } else {
                 log.warning("Unable to start LAN listener: \(error.localizedDescription, privacy: .public)")
+                scheduleRecovery()
             }
         }
     }
@@ -456,6 +545,7 @@ final class LanTransport {
     ) {
         switch state {
         case .ready:
+            recoveryAttempts = 0
             listenerWaitingSinceMs = nil
             clearPermissionWarningIfNeeded()
             if let port = failedListener.port {
@@ -479,6 +569,7 @@ final class LanTransport {
                 startListener(preferDefaultPort: false)
             } else {
                 log.warning("LAN listener failed: \(String(describing: error), privacy: .public)")
+                scheduleRecovery()
             }
         case .waiting(let error):
             log.debug(
@@ -501,8 +592,8 @@ final class LanTransport {
                 self?.updateDiscoveredServices(results)
             }
         }
-        newBrowser.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+        newBrowser.stateUpdateHandler = { [weak self, weak newBrowser] state in
+            guard let self, let newBrowser, browser === newBrowser else { return }
             switch state {
             case .ready:
                 browserWaitingSinceMs = nil
@@ -514,6 +605,9 @@ final class LanTransport {
                     "Bonjour",
                     reason: "Local Wi-Fi discovery is unavailable; check Local Network permission"
                 )
+                newBrowser.cancel()
+                browser = nil
+                scheduleRecovery()
             case .waiting(let error):
                 log.debug(
                     "LAN discovery waiting: \(String(describing: error), privacy: .public)\(Self.permissionErrorLogSuffix(error))"

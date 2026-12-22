@@ -292,7 +292,10 @@ private struct AttachmentPickerModifiers: ViewModifier {
                             return
                         }
                         Self.log.info("Loaded selected photo (\(data.count, privacy: .public) bytes)")
-                        guard let jpeg = MediaCompressor.compressImage(data: data) else {
+                        let prepared = await Task.detached(priority: .userInitiated) {
+                            MediaCompressor.compressImage(data: data)
+                        }.value
+                        guard let jpeg = prepared else {
                             Self.log.error(
                                 "Could not decode or compress selected photo (\(data.count, privacy: .public) bytes)"
                             )
@@ -313,10 +316,15 @@ private struct AttachmentPickerModifiers: ViewModifier {
             }
             .sheet(isPresented: $showCamera) {
                 CameraPicker { image in
-                    if let jpeg = MediaCompressor.compress(image: image) {
-                        onPhotoReady(jpeg)
-                    } else {
-                        onAttachmentError(String(localized: "Could not prepare photo"))
+                    Task {
+                        let prepared = await Task.detached(priority: .userInitiated) {
+                            MediaCompressor.compress(image: image)
+                        }.value
+                        if let prepared {
+                            onPhotoReady(prepared)
+                        } else {
+                            onAttachmentError(String(localized: "Could not prepare photo"))
+                        }
                     }
                 }
             }

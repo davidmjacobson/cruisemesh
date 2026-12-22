@@ -381,7 +381,7 @@ struct GroupChatView: View {
             statusMessage = String(localized: "That voice message is too long to send. Try a shorter one.")
             return
         }
-        sender.sendAttachment(
+        let result = sender.sendAttachment(
             group: activeGroup,
             attachment: AttachmentPayload(
                 mediaType: .audio,
@@ -391,6 +391,10 @@ struct GroupChatView: View {
             ),
             replyToMsgId: replyingTo.flatMap { replyMetadata[replyMessageKey($0)]?.msgId }
         )
+        guard result == .stored else {
+            statusMessage = String(localized: "Could not save that voice message")
+            return
+        }
         replyingTo = nil
         reload()
     }
