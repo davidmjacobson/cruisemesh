@@ -52,6 +52,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -259,6 +260,30 @@ fun ChatListScreen(
         // friend-added sheet offers it first, but that sheet is gone in a
         // second if somebody swipes it; this is where it waits.
         val showAirplaneHint by AirplaneDemoHintStore.showHint.collectAsState()
+        // With this little room the cards alone fill the screen, and the chats
+        // are what people came for.
+        val configuration = LocalConfiguration.current
+        val chatsFirst = summaries.isNotEmpty() &&
+            (configuration.screenHeightDp < 480 || configuration.fontScale >= 1.5f)
+        val optionalCards: @Composable () -> Unit = {
+            sailChecklistProgress?.let { progress ->
+                SailChecklistCard(
+                    progress = progress,
+                    onClick = onSailChecklistClick,
+                    onDismiss = onDismissSailChecklist,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
+            if (showWifiTip) {
+                KeepWifiOnTip(onDismiss = { WifiTipStore.dismiss(tipContext) })
+            }
+            if (ChatListLogic.showsAirplaneHint(showAirplaneHint, summaries)) {
+                AirplaneDemoHint(
+                    onDismiss = { AirplaneDemoHintStore.dismiss(tipContext) },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
+        }
         LazyColumn(
             modifier = Modifier.padding(innerPadding).fillMaxSize(),
             // Clear of the floating button, which would sit on the last chat.
@@ -305,23 +330,7 @@ fun ChatListScreen(
                         onClick = onMeshStatusClick,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     )
-                    sailChecklistProgress?.let { progress ->
-                        SailChecklistCard(
-                            progress = progress,
-                            onClick = onSailChecklistClick,
-                            onDismiss = onDismissSailChecklist,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                        )
-                    }
-                    if (showWifiTip) {
-                        KeepWifiOnTip(onDismiss = { WifiTipStore.dismiss(tipContext) })
-                    }
-                    if (ChatListLogic.showsAirplaneHint(showAirplaneHint, summaries)) {
-                        AirplaneDemoHint(
-                            onDismiss = { AirplaneDemoHintStore.dismiss(tipContext) },
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                        )
-                    }
+                    if (!chatsFirst) optionalCards()
                 }
             }
             if (summaries.isEmpty()) {
@@ -395,6 +404,7 @@ fun ChatListScreen(
                     }
                 }
             }
+            if (chatsFirst) item(key = "cards") { Column { optionalCards() } }
         }
     }
 }

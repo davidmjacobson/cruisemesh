@@ -10,6 +10,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.cruisemesh.app.mesh.HostCoreLibrary
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -86,6 +87,28 @@ class ChatListLayoutUiTest {
 
         compose.onNodeWithText("Theo").assertIsDisplayed().performClick()
         assertEquals("Theo", opened)
+    }
+
+    @Test
+    fun setupCardsComeAfterTheChatsWhenSpaceIsTight() {
+        show(
+            listOf(
+                ChatSummary(
+                    chatId = ByteArray(16) { 2 },
+                    title = "Maya",
+                    isGroup = false,
+                    lastMessage = null,
+                    unreadCount = 0,
+                    ownDeliveredThrough = 0uL,
+                    ownReadThrough = 0uL,
+                ),
+            ),
+        )
+        val list = compose.onNode(hasScrollToNodeAction())
+        list.performScrollToNode(hasText("Before you sail", substring = true))
+        val card = compose.onNodeWithText("Before you sail", substring = true).fetchSemanticsNode().positionInRoot.y
+        val chat = compose.onNodeWithText("Maya").fetchSemanticsNode().positionInRoot.y
+        assertTrue("card at $card, chat at $chat", card > chat)
     }
 
     @Test
