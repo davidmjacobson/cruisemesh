@@ -1041,6 +1041,7 @@ private fun ConversationScreen(
                     } else {
                         null
                     },
+                    undeliveredText = stringResource(R.string.ui_not_delivered_until_near),
                     nowMs = System.currentTimeMillis(),
                 ) + deviceRows,
         )
@@ -2116,6 +2117,7 @@ fun messageInfoRows(
     outboundExpiryMs: Long? = null,
     senderDisplayId: String? = null,
     senderIdLabel: String? = null,
+    undeliveredText: String? = null,
     nowMs: Long = System.currentTimeMillis(),
 ): List<MessageInfoRow> {
     val sentAt = java.text.SimpleDateFormat(
@@ -2124,7 +2126,7 @@ fun messageInfoRows(
     ).format(java.util.Date(message.timestamp))
     val statusValue = when {
         isOwn && tick == TickStatus.SENT && outboundExpiryMs != null && outboundExpiryMs <= nowMs ->
-            "Not delivered — expired"
+            undeliveredText
         isOwn && tick == TickStatus.SENT && outboundExpiryMs != null ->
             "Still trying — expires in ${expiryRemainingText(outboundExpiryMs - nowMs)}"
         tick != null -> tickLegendText(tick)

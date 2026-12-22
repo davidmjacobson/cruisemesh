@@ -1188,7 +1188,7 @@ func messageInfoRows(
     rows.append(.labeled(label: "Time", value: sentAt))
 
     if isOwn, tick == .sent, let expiry = outboundExpiryMs, expiry <= nowMs {
-        rows.append(.labeled(label: "Status", value: "Not delivered — expired"))
+        rows.append(.labeled(label: "Status", value: String(localized: "Not delivered. It will be sent when your phones are near each other.")))
     } else if isOwn, tick == .sent, let expiry = outboundExpiryMs {
         rows.append(.labeled(
             label: "Status",

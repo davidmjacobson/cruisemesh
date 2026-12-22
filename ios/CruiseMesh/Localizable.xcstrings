@@ -4193,6 +4193,16 @@
         }
       }
     },
+    "Not delivered. It will be sent when your phones are near each other.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not delivered. It will be sent when your phones are near each other."
+          }
+        }
+      }
+    },
     "Not now": {
       "localizations": {
         "en": {
