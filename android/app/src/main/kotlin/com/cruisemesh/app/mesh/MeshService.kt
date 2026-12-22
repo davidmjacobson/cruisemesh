@@ -2831,9 +2831,6 @@ class MeshService : Service() {
             queuedBytes += envelopeProcessor?.syncReceiptsFirst(identity, contact, address) ?: 0L
             queuedBytes += envelopeProcessor?.syncGroupReceiptsToPeer(identity, contact, address) ?: 0L
             val peerHasThrough = DigestSync.throughLamportForSelf(entries, identity.userId)
-            val queuedByLamport = store
-                .outboundEnvelopesAfter(contact.userId, identity.userId, peerHasThrough)
-                .associateBy { it.lamport }
             // Same once-per-session bound as the core spray plan, and asked
             // the same way -- per kind. A peer that lacks the bit for a kind
             // never advances its DELIVERED watermark past that kind, so this
@@ -2842,19 +2839,24 @@ class MeshService : Service() {
             val alreadyOffered =
                 MeshRouter.hiddenOfferedFor(address).mapTo(mutableSetOf(), UserIdHex::encode)
             val newlyOffered = mutableListOf<ByteArray>()
-            val missing = store.messagesAfter(contact.userId, identity.userId, peerHasThrough)
-            for (message in missing) {
-                val outbound = queuedByLamport[message.lamport] ?: backfillOutboundAuthoredEnvelope(identity, contact, message)
-                if (outbound != null) {
-                    if (
-                        coreIsHiddenSprayKind(outbound.kind) &&
-                        !MeshRouter.peerAcksHiddenKind(address, outbound.kind)
-                    ) {
-                        if (UserIdHex.encode(outbound.msgId) in alreadyOffered) continue
-                        newlyOffered += outbound.msgId
-                    }
-                    queuedBytes += sendStoredOutboundEnvelope(address, outbound)
+            // Core decides what they lack, including what is worth sending
+            // again (`digest_answer.rs`).
+            val missing = try {
+                store.digestAnswer(identity, contact, peerHasThrough, System.currentTimeMillis())
+            } catch (error: CoreException) {
+                Log.w(TAG, "Could not work out what $address is missing", error)
+                emptyList()
+            }
+            for (outbound in missing) {
+                if (
+                    coreIsHiddenSprayKind(outbound.kind) &&
+                    !MeshRouter.peerAcksHiddenKind(address, outbound.kind)
+                ) {
+                    if (UserIdHex.encode(outbound.msgId) in alreadyOffered) continue
+                    newlyOffered += outbound.msgId
                 }
+                GossipState.seenIds.record(outbound.msgId)
+                queuedBytes += sendStoredOutboundEnvelope(address, outbound)
             }
             MeshRouter.recordHiddenOffered(address, newlyOffered)
             // New peers advertise per-group watermarks. Old clients never do,
@@ -2918,49 +2920,16 @@ class MeshService : Service() {
             if (skipAnsweredGroups && groupDigestAnswers.answered(address, group.id)) continue
             if (!group.memberUserIds.any { it.contentEquals(peerUserId) }) continue
             if (!group.memberUserIds.any { it.contentEquals(identity.userId) }) continue
-            val envelopes = store.outboundEnvelopesAfter(group.id, identity.userId, afterLamport)
-            for (envelope in envelopes) {
-                // Pairwise invites are only useful to their intended recipient;
-                // group-sealed text has recipientUserId = group.id.
-                if (envelope.kind == KIND_GROUP_INVITE &&
-                    !envelope.recipientUserId.contentEquals(peerUserId)
-                ) {
-                    continue
-                }
-                queuedBytes += sendStoredOutboundEnvelope(address, envelope)
-            }
+            val envelopes = store.groupDigestAnswer(
+                group.id,
+                identity.userId,
+                peerUserId,
+                afterLamport,
+                System.currentTimeMillis(),
+            )
+            for (envelope in envelopes) queuedBytes += sendStoredOutboundEnvelope(address, envelope)
         }
         return queuedBytes
-    }
-
-    /**
-     * Re-seals one locally authored chat-stream message the outbound queue no
-     * longer holds a sealed copy of, so this peer's digest can be answered for
-     * that lamport.
-     *
-     * Core decides what happens to the rebuilt envelope beyond being returned
-     * here (`outbound_retirement.rs`, #283). A row can be missing because it
-     * predates the outbound-envelope table, because a delivered receipt retired
-     * it, or because a newer generation of a snapshot kind superseded it; only
-     * the first belongs back in the queue, and only core knows which case this
-     * is. This function never assumes: it asks, sends what comes back, and
-     * leaves the queue to the store. The returned `msgId` is the message's own
-     * persisted id, so [GossipState.seenIds] and the `alreadyOffered` bound in
-     * [respondToDigest] both keep recognising a retransmission as one.
-     */
-    private fun backfillOutboundAuthoredEnvelope(
-        identity: Identity,
-        contact: Contact,
-        message: StoredMessage,
-    ): OutboundEnvelope? {
-        val authored = try {
-            store.backfillPairwiseEnvelope(identity, contact, message, null)
-        } catch (error: CoreException) {
-            Log.w(TAG, "Unable to backfill legacy authored envelope", error)
-            return null
-        }
-        GossipState.seenIds.record(authored.envelope.msgId)
-        return authored.envelope
     }
 
     /** Sends one previously persisted outbound envelope on the exact link [address]. */

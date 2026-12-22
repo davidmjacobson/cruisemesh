@@ -14,6 +14,7 @@ mod crypto;
 mod deep_link;
 mod device_link;
 mod device_roster;
+mod digest_answer;
 mod engine;
 mod framing;
 mod gossip;

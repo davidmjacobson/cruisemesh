@@ -39,8 +39,7 @@
 //!   predicate requires a `messages` row at the same `(chat_id,
 //!   sender_user_id, lamport)`, which is what both shells' digest responder
 //!   re-seals from when a peer's contiguous digest asks for a lamport the
-//!   queue no longer holds (`backfillOutboundAuthoredEnvelope` on Android,
-//!   `backfillOutbound` on iOS, both reaching
+//!   queue no longer holds (`MessageStore::digest_answer`, reaching
 //!   `MessageStore::backfill_pairwise_envelope`). This is what makes an
 //!   over-reported watermark — the receipt-repair lane reports a peer-stream
 //!   MAX that can legitimately sit above a lamport the peer never filed —
@@ -1344,7 +1343,7 @@ mod tests {
                 Some(msg_id) => msg_id.clone(),
                 None => {
                     store
-                        .backfill_pairwise_envelope(me.clone(), contact.clone(), message, None)
+                        .backfill_pairwise_envelope(me.clone(), contact.clone(), message, None, NOW)
                         .unwrap()
                         .envelope
                         .msg_id
@@ -1437,7 +1436,13 @@ mod tests {
         assert!(queued(&store, &me, &peer).is_empty());
 
         let rebuilt = store
-            .backfill_pairwise_envelope(me.clone(), contact.clone(), authored.message.clone(), None)
+            .backfill_pairwise_envelope(
+                me.clone(),
+                contact.clone(),
+                authored.message.clone(),
+                None,
+                NOW,
+            )
             .unwrap();
         assert_eq!(
             rebuilt.envelope.msg_id, authored.envelope.msg_id,
@@ -1471,7 +1476,7 @@ mod tests {
         assert!(queued(&store, &me, &peer).is_empty());
 
         store
-            .backfill_pairwise_envelope(me.clone(), contact.clone(), authored.message, None)
+            .backfill_pairwise_envelope(me.clone(), contact.clone(), authored.message, None, NOW)
             .unwrap();
         assert_eq!(
             queued(&store, &me, &peer),
@@ -1501,7 +1506,7 @@ mod tests {
             conn.execute("DELETE FROM outbound_envelopes", []).unwrap();
         }
         let rebuilt = store
-            .backfill_pairwise_envelope(me.clone(), contact.clone(), hint.message, None)
+            .backfill_pairwise_envelope(me.clone(), contact.clone(), hint.message, None, NOW)
             .unwrap();
         assert!(
             !rebuilt.envelope.sealed.is_empty(),
@@ -1538,7 +1543,7 @@ mod tests {
             conn.execute("DELETE FROM outbound_envelopes", []).unwrap();
         }
         let rebuilt = store
-            .backfill_pairwise_envelope(me.clone(), contact.clone(), hint.message, None)
+            .backfill_pairwise_envelope(me.clone(), contact.clone(), hint.message, None, NOW)
             .unwrap();
         let a_day_later = NOW + 24 * 60 * 60 * 1_000;
         assert!(

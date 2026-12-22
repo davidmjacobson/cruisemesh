@@ -593,6 +593,18 @@ the only path for it. Carried rows — other people's mail, of which this
 device may be the only copy — are outside this rule entirely and keep
 leaving only under `CARRY-01`.
 
+**A digest is answered in proportion.** What a peer has not confirmed is
+always sent, re-sealed with a fresh expiry once its delivery lifetime has
+passed; an expiry counted from the authoring day would be dropped on arrival,
+leaving a gap that never closes. What it has confirmed is offered again at most
+once an hour for the same reported position, a megabyte at a time, oldest
+first. Confirmed messages past their lifetime go only to a peer at the furthest
+position it ever reported: that is a gap a MAX receipt hid. A peer that went
+backwards was reset, and is not sent the old chat. The position a digest
+reports also counts control messages the peer consumed without keeping a row.
+`core/src/digest_answer.rs` owns these rules for one-to-one chats, and the
+once-an-hour bound for groups.
+
 **A re-seal answers the peer; it does not re-admit the row.** The two
 watermarks in the previous paragraph do not move together: a digest reports
 the *contiguous* watermark and retirement follows the *MAX*, so any hole in
@@ -1522,7 +1534,7 @@ against the tree as it stands. Labels:
 | LAN scan and socket lifecycle | `LanTransport.kt` and scan files | `LanTransport.swift` and scan files | primitives in `lan_util.rs` / `lan_session.rs` | shell-forever (drivers) | shared progress policy in D2/D3 |
 | BLE central / peripheral lifecycle | `BleCentral.kt`, `BlePeripheral.kt` | `BleTransport.swift` | framing only, in `framing.rs` | shell-forever | — |
 | Push, OS polling, background wake | `relay/RelayPushClient.kt` + service scheduling | `Relay/RelayPushClient.swift` + controller scheduling | none | shell-forever | push stays a pass nudge only |
-| Outbound queue retirement | no policy — `respondToDigest` in `MeshService.kt` calls the core re-seal | no policy — `handleDigest` in `MeshController.swift` calls the same | `outbound_retirement.rs` owns coverage retirement, supersession, per-kind expiry and whether a re-seal rejoins the queue; `store.rs` executes them at receipt time and on open (#283) | presentation-only | stays core; no shell decides any of it, and the digest responders' re-seal loop is the one caller that must stay a caller |
+| Outbound queue retirement | no policy — `respondToDigest` in `MeshService.kt` calls `digest_answer` | no policy — `handleDigest` in `MeshController.swift` calls the same | `outbound_retirement.rs` owns coverage retirement, supersession, per-kind expiry and whether a re-seal rejoins the queue; `store.rs` executes them at receipt time and on open (#283) | presentation-only | stays core; no shell decides any of it, and the digest responders' re-seal loop is the one caller that must stay a caller |
 | Delivery / transport / health UI | Compose status surfaces | SwiftUI status surfaces | semantic facts in `connection_health.rs` / `semantic.rs` | presentation-only | core facts, native presentation; D3 |
 | Field diagnostics archive | `debug/DiagnosticsShare.kt` + `debug/ProtocolEventExport.kt`, a wrapper that writes one file | `UI/DiagnosticsArchive.swift` + `ProtocolEventExport` in `UI/FieldMetricsExport.swift`, the same wrapper | `protocol_event.rs` owns the schema, the ring, redaction, export and replay; `store.rs`, `authoring.rs` and `spray_policy.rs` emit | presentation-only | done (B1); neither shell decides anything about an event, they attach a file to a share sheet |
 | Relay migration canary | `mesh/RelayShadowAdapter.kt` captures a few legacy passes a day and compares them; it opens no socket, writes only the event ring, and refuses to run when the core engine is active (C1) | `Relay/RelayShadowAdapter.swift` is the twin (C2): it captures the sampled legacy pass's receipts+authored slice as values, feeds `core_relay_shadow_compare`, writes only the event ring through a report sink it holds instead of the store, and `relayShadowPermitted` refuses it against the core engine. A reflection test pins that no capture or adapter field is a networking or store type | `session/relay_shadow.rs` is the read-only planner, and it calls `relay_pass.rs`'s own destination and request helpers rather than restating them | delete | removed with the legacy engine in C5; it is scaffolding for the evidence, not architecture |

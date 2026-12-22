@@ -5061,69 +5061,6 @@ public protocol MessageStoreProtocol : AnyObject {
     func backfillOutgoingReceiptEnvelopes(identity: Identity, nowMs: Int64) throws  -> [Data]
     
     /**
-     * Re-seal one locally authored message for a peer whose gap-aware digest
-     * says it is missing that lamport, when the outbound queue no longer holds
-     * the sealed copy. Both shells' digest responders reach this through
-     * `queuedByLamport[lamport] ?: backfill(...)`.
-     *
-     * A queue row can be absent for three quite different reasons, and #283
-     * made the difference matter. Before it, absence meant only "authored
-     * before the outbound queue table existed", so re-sealing *and re-queuing*
-     * was right. Now it can also mean "retired on proof of delivery" or
-     * "retired because a newer generation of this snapshot kind superseded
-     * it", and re-queuing those would undo the retirement on the next digest —
-     * with the queue regrown, the relay uploader re-posting acknowledged mail,
-     * and (before the identity fix below) a fresh random `msg_id` defeating
-     * every dedupe set on both sides.
-     *
-     * So this function separates the two obligations that used to be one:
-     *
-     * * **Re-sealing is unconditional.** The peer asked for the lamport, and
-     * its digest watermark is the gap-aware contiguous one, so it genuinely
-     * may be missing a message our own MAX-based delivered watermark
-     * covers. Refusing to answer would strand the peer's contiguity
-     * permanently. The returned envelope is for immediate transmission on
-     * the link that asked.
-     * * **Re-queuing is conditional**, on
-     * [`crate::outbound_retirement::backfill_rejoins_the_queue`]: only a row
-     * whose absence is unexplained — genuinely legacy, still undelivered,
-     * still the kind of thing the queue is for — goes back in. A repair copy
-     * never re-enters the relay-upload set or the standing spray set.
-     *
-     * The envelope's identity is the message's own persisted `msg_id`, not a
-     * new random one, so a message re-sealed on ten successive digests carries
-     * one id forever: the peer's seen-set dedupes it, and the once-per-session
-     * hidden-kind offer bound in both shells (which is keyed on `msg_id`)
-     * still bounds it. A pre-`msg_id` legacy row is given one and it is
-     * written back, so the identity is durable from then on.
-     *
-     * A stable identity does mean a peer that already recorded this `msg_id`
-     * as seen drops the retransmission. That is the point nearly everywhere —
-     * a peer that holds the message needs no second copy, and the receive path
-     * deliberately records an id only once handling reached a terminal state,
-     * so an envelope whose store failed stays re-presentable. The one case it
-     * costs anything is a peer that received the envelope and dropped it as
-     * expired: it drops the re-seal too, until its bounded FIFO seen-set
-     * evicts the id. That is the trade-off any stable identity makes, and the
-     * alternative — a fresh random id on every digest — is precisely the
-     * resend chatter the HELLO2 capability flags were introduced to stop.
-     *
-     * Its delivery expiry is [`crate::default_expiry`] from the authoring
-     * timestamp — the flat default, deliberately not the per-kind authored
-     * lifetime. The short ephemeral lifetimes are an authoring policy; applied
-     * here they would hand back an envelope that expired the moment it was
-     * built (a thirty-minute lifetime measured from a two-day-old timestamp),
-     * which the shells would frame anyway and the recipient's inbound gate
-     * would drop as expired — dead bytes on the most constrained link, and a
-     * hole in the peer's stream that could never close. A stale endpoint
-     * inside such an envelope is still refused: the payload's own validity
-     * stamp owns that check (#278) and is untouched by this.
-     *
-     * Repeated calls return the already-persisted envelope when one exists.
-     */
-    func backfillPairwiseEnvelope(identity: Identity, contact: Contact, message: StoredMessage, replyToMsgId: Data?) throws  -> AuthoredEnvelope
-    
-    /**
      * Return the redacted content inventory used by both mobile backup UIs.
      * Expired queue rows are excluded because snapshot sanitation removes
      * them regardless of which options the user selects.
@@ -5372,8 +5309,11 @@ public protocol MessageStoreProtocol : AnyObject {
     
     /**
      * A sync digest for `chat_id` (DESIGN.md §7.3): one [`DigestEntry`] per
-     * distinct sender who has ever posted in this chat, each with their
-     * [`MessageStore::highest_contiguous_lamport`]. Ordered by
+     * distinct sender who has ever posted in this chat, each with the lamport
+     * through which this device has handled everything they sent. That counts
+     * [`MessageStore::consumed_hidden_lamports`], the control messages that
+     * left no row, such as a kind this build does not know: no resend could
+     * ever fill those positions. Ordered by
      * `sender_user_id` for a deterministic wire encoding. See the module
      * docs for why this covers only the contiguous-lamport half of §7.3's
      * digest (the recent-msg_id bloom filter is deferred).
@@ -6507,6 +6447,12 @@ public protocol MessageStoreProtocol : AnyObject {
     func deliveryHintsForPeer(peerUserId: Data, nowMs: Int64) throws  -> [Data]
     
     /**
+     * Our messages to `contact` that they are missing, given that their digest
+     * reports holding everything through `peer_has_through`. Oldest first.
+     */
+    func digestAnswer(identity: Identity, contact: Contact, peerHasThrough: UInt64, nowMs: Int64) throws  -> [OutboundEnvelope]
+    
+    /**
      * Store a foreign envelope for later store-and-forward delivery
      * (DESIGN.md §5.3 carry queue). Keyed on `msg_id`, so re-enqueuing an
      * envelope we're already carrying is a no-op (returns `false`); a fresh
@@ -6666,6 +6612,12 @@ public protocol MessageStoreProtocol : AnyObject {
     func getPendingSharedRequest(requesterUserId: Data) throws  -> PendingSharedRequest?
     
     func getSharedRequestDismissal(requesterUserId: Data) throws  -> SharedRequestDismissal?
+    
+    /**
+     * The same for one group: our queued group messages, and invites addressed
+     * to this member, above the position they report.
+     */
+    func groupDigestAnswer(groupId: Data, ownUserId: Data, peerUserId: Data, peerHasThrough: UInt64, nowMs: Int64) throws  -> [OutboundEnvelope]
     
     /**
      * The imported group whose recent-day hints include `hint`, if any --
@@ -7468,6 +7420,8 @@ public protocol MessageStoreProtocol : AnyObject {
     /**
      * Expiry of a locally-authored message's durable outbound envelope.
      * This remains available after the retry queue prunes expired ciphertext.
+     * `None` in a group, where some members may well have the message: one
+     * expiry cannot say whether it was delivered.
      *
      * Person-level, with §5's lowest-device-id tie-break: this device's own
      * authored rows are on the legacy stream, which that ordering names first.
@@ -8887,78 +8841,6 @@ open func backfillOutgoingReceiptEnvelopes(identity: Identity, nowMs: Int64)thro
 }
     
     /**
-     * Re-seal one locally authored message for a peer whose gap-aware digest
-     * says it is missing that lamport, when the outbound queue no longer holds
-     * the sealed copy. Both shells' digest responders reach this through
-     * `queuedByLamport[lamport] ?: backfill(...)`.
-     *
-     * A queue row can be absent for three quite different reasons, and #283
-     * made the difference matter. Before it, absence meant only "authored
-     * before the outbound queue table existed", so re-sealing *and re-queuing*
-     * was right. Now it can also mean "retired on proof of delivery" or
-     * "retired because a newer generation of this snapshot kind superseded
-     * it", and re-queuing those would undo the retirement on the next digest —
-     * with the queue regrown, the relay uploader re-posting acknowledged mail,
-     * and (before the identity fix below) a fresh random `msg_id` defeating
-     * every dedupe set on both sides.
-     *
-     * So this function separates the two obligations that used to be one:
-     *
-     * * **Re-sealing is unconditional.** The peer asked for the lamport, and
-     * its digest watermark is the gap-aware contiguous one, so it genuinely
-     * may be missing a message our own MAX-based delivered watermark
-     * covers. Refusing to answer would strand the peer's contiguity
-     * permanently. The returned envelope is for immediate transmission on
-     * the link that asked.
-     * * **Re-queuing is conditional**, on
-     * [`crate::outbound_retirement::backfill_rejoins_the_queue`]: only a row
-     * whose absence is unexplained — genuinely legacy, still undelivered,
-     * still the kind of thing the queue is for — goes back in. A repair copy
-     * never re-enters the relay-upload set or the standing spray set.
-     *
-     * The envelope's identity is the message's own persisted `msg_id`, not a
-     * new random one, so a message re-sealed on ten successive digests carries
-     * one id forever: the peer's seen-set dedupes it, and the once-per-session
-     * hidden-kind offer bound in both shells (which is keyed on `msg_id`)
-     * still bounds it. A pre-`msg_id` legacy row is given one and it is
-     * written back, so the identity is durable from then on.
-     *
-     * A stable identity does mean a peer that already recorded this `msg_id`
-     * as seen drops the retransmission. That is the point nearly everywhere —
-     * a peer that holds the message needs no second copy, and the receive path
-     * deliberately records an id only once handling reached a terminal state,
-     * so an envelope whose store failed stays re-presentable. The one case it
-     * costs anything is a peer that received the envelope and dropped it as
-     * expired: it drops the re-seal too, until its bounded FIFO seen-set
-     * evicts the id. That is the trade-off any stable identity makes, and the
-     * alternative — a fresh random id on every digest — is precisely the
-     * resend chatter the HELLO2 capability flags were introduced to stop.
-     *
-     * Its delivery expiry is [`crate::default_expiry`] from the authoring
-     * timestamp — the flat default, deliberately not the per-kind authored
-     * lifetime. The short ephemeral lifetimes are an authoring policy; applied
-     * here they would hand back an envelope that expired the moment it was
-     * built (a thirty-minute lifetime measured from a two-day-old timestamp),
-     * which the shells would frame anyway and the recipient's inbound gate
-     * would drop as expired — dead bytes on the most constrained link, and a
-     * hole in the peer's stream that could never close. A stale endpoint
-     * inside such an envelope is still refused: the payload's own validity
-     * stamp owns that check (#278) and is untouched by this.
-     *
-     * Repeated calls return the already-persisted envelope when one exists.
-     */
-open func backfillPairwiseEnvelope(identity: Identity, contact: Contact, message: StoredMessage, replyToMsgId: Data?)throws  -> AuthoredEnvelope {
-    return try  FfiConverterTypeAuthoredEnvelope.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_cruisemesh_core_fn_method_messagestore_backfill_pairwise_envelope(self.uniffiClonePointer(),
-        FfiConverterTypeIdentity.lower(identity),
-        FfiConverterTypeContact.lower(contact),
-        FfiConverterTypeStoredMessage.lower(message),
-        FfiConverterOptionData.lower(replyToMsgId),$0
-    )
-})
-}
-    
-    /**
      * Return the redacted content inventory used by both mobile backup UIs.
      * Expired queue rows are excluded because snapshot sanitation removes
      * them regardless of which options the user selects.
@@ -9314,8 +9196,11 @@ open func carriedMsgIds(limit: UInt64)throws  -> [Data] {
     
     /**
      * A sync digest for `chat_id` (DESIGN.md §7.3): one [`DigestEntry`] per
-     * distinct sender who has ever posted in this chat, each with their
-     * [`MessageStore::highest_contiguous_lamport`]. Ordered by
+     * distinct sender who has ever posted in this chat, each with the lamport
+     * through which this device has handled everything they sent. That counts
+     * [`MessageStore::consumed_hidden_lamports`], the control messages that
+     * left no row, such as a kind this build does not know: no resend could
+     * ever fill those positions. Ordered by
      * `sender_user_id` for a deterministic wire encoding. See the module
      * docs for why this covers only the contiguous-lamport half of §7.3's
      * digest (the recent-msg_id bloom filter is deferred).
@@ -10870,6 +10755,21 @@ open func deliveryHintsForPeer(peerUserId: Data, nowMs: Int64)throws  -> [Data] 
 }
     
     /**
+     * Our messages to `contact` that they are missing, given that their digest
+     * reports holding everything through `peer_has_through`. Oldest first.
+     */
+open func digestAnswer(identity: Identity, contact: Contact, peerHasThrough: UInt64, nowMs: Int64)throws  -> [OutboundEnvelope] {
+    return try  FfiConverterSequenceTypeOutboundEnvelope.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_cruisemesh_core_fn_method_messagestore_digest_answer(self.uniffiClonePointer(),
+        FfiConverterTypeIdentity.lower(identity),
+        FfiConverterTypeContact.lower(contact),
+        FfiConverterUInt64.lower(peerHasThrough),
+        FfiConverterInt64.lower(nowMs),$0
+    )
+})
+}
+    
+    /**
      * Store a foreign envelope for later store-and-forward delivery
      * (DESIGN.md §5.3 carry queue). Keyed on `msg_id`, so re-enqueuing an
      * envelope we're already carrying is a no-op (returns `false`); a fresh
@@ -11123,6 +11023,22 @@ open func getSharedRequestDismissal(requesterUserId: Data)throws  -> SharedReque
     return try  FfiConverterOptionTypeSharedRequestDismissal.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
     uniffi_cruisemesh_core_fn_method_messagestore_get_shared_request_dismissal(self.uniffiClonePointer(),
         FfiConverterData.lower(requesterUserId),$0
+    )
+})
+}
+    
+    /**
+     * The same for one group: our queued group messages, and invites addressed
+     * to this member, above the position they report.
+     */
+open func groupDigestAnswer(groupId: Data, ownUserId: Data, peerUserId: Data, peerHasThrough: UInt64, nowMs: Int64)throws  -> [OutboundEnvelope] {
+    return try  FfiConverterSequenceTypeOutboundEnvelope.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_cruisemesh_core_fn_method_messagestore_group_digest_answer(self.uniffiClonePointer(),
+        FfiConverterData.lower(groupId),
+        FfiConverterData.lower(ownUserId),
+        FfiConverterData.lower(peerUserId),
+        FfiConverterUInt64.lower(peerHasThrough),
+        FfiConverterInt64.lower(nowMs),$0
     )
 })
 }
@@ -12327,6 +12243,8 @@ open func outboundEnvelopesAfter(chatId: Data, senderUserId: Data, afterLamport:
     /**
      * Expiry of a locally-authored message's durable outbound envelope.
      * This remains available after the retry queue prunes expired ciphertext.
+     * `None` in a group, where some members may well have the message: one
+     * expiry cannot say whether it was delivered.
      *
      * Person-level, with §5's lowest-device-id tie-break: this device's own
      * authored rows are on the legacy stream, which that ordering names first.
@@ -58990,9 +58908,6 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_method_messagestore_backfill_outgoing_receipt_envelopes() != 46042) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cruisemesh_core_checksum_method_messagestore_backfill_pairwise_envelope() != 38262) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_backup_inventory() != 55991) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -59035,7 +58950,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_method_messagestore_carried_msg_ids() != 34000) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cruisemesh_core_checksum_method_messagestore_chat_digest() != 38268) {
+    if (uniffi_cruisemesh_core_checksum_method_messagestore_chat_digest() != 49700) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_chat_preview() != 31454) {
@@ -59227,6 +59142,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_method_messagestore_delivery_hints_for_peer() != 55681) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_cruisemesh_core_checksum_method_messagestore_digest_answer() != 6571) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_enqueue_carried_envelope() != 34720) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -59267,6 +59185,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_get_shared_request_dismissal() != 30817) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_cruisemesh_core_checksum_method_messagestore_group_digest_answer() != 35462) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_group_matching_hint() != 19074) {
@@ -59440,7 +59361,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_method_messagestore_outbound_envelopes_after() != 35551) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cruisemesh_core_checksum_method_messagestore_outbound_message_expiry() != 133) {
+    if (uniffi_cruisemesh_core_checksum_method_messagestore_outbound_message_expiry() != 45100) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_outgoing_receipt_envelope() != 31920) {
