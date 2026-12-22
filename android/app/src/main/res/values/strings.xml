@@ -267,6 +267,12 @@
     <string name="notification_mesh_paused_bluetooth">Paused — turn on Bluetooth to sync nearby</string>
     <string name="notification_mesh_relaying">Carrying messages nearby</string>
     <string name="notification_mesh_relaying_with_audio">Carrying messages nearby (Bluetooth audio also connected)</string>
+    <string name="notification_messages_channel_name">Messages</string>
+    <string name="notification_messages_channel_description">Incoming CruiseMesh messages</string>
+    <!-- %1$s is a friend's name -->
+    <string name="notification_friend_added">%1$s added you. Say hi.</string>
+    <string name="notification_reply_not_sent">Your reply was not sent</string>
+    <string name="notification_reply_not_sent_body">Your text is saved in the chat. Tap to open it.</string>
     <string name="notification_stop_cruisemesh">Stop CruiseMesh</string>
     <string name="ui_save">Save</string>
     <string name="ui_save_your_identity_and_messages_to_an_encrypted">Save your identity and messages to an encrypted file.</string>
@@ -408,6 +414,13 @@
     <string name="ui_setup_saved">Setup saved</string>
     <string name="ui_well_finish_checking_when_this_phone_is_online">We’ll finish checking when this phone is online.</string>
     <string name="ui_shore_pass_wasnt_set_up">Shore Pass wasn’t set up</string>
+    <!-- Shown instead of the app when the account or messages cannot be read at launch -->
+    <string name="ui_account_cannot_be_read">CruiseMesh can\'t read your account right now. Nothing has been deleted. Restart this phone, then open CruiseMesh again.</string>
+    <string name="ui_messages_cannot_be_opened">CruiseMesh can\'t open your messages right now. Nothing has been deleted. If this phone is low on storage, free up some space, then try again.</string>
+    <!-- Home screen notices after something could not be recovered -->
+    <string name="ui_message_history_was_reset">Message history could not be read and was reset.</string>
+    <string name="ui_this_phone_has_a_new_account">This phone has a new CruiseMesh account</string>
+    <string name="ui_this_phone_has_a_new_account_body">The old account on this phone could no longer be opened. If you have a backup file, reinstall CruiseMesh and restore it. Otherwise, friends need to add you again before you can message each other.</string>
     <string name="ui_try_again">Try again</string>
     <string name="ui_not_now">Not now</string>
     <string name="ui_shore_pass_is_set_up">Shore Pass is set up</string>

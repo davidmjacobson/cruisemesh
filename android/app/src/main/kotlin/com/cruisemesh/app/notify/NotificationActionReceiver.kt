@@ -6,9 +6,10 @@ import android.content.Intent
 import android.util.Log
 import androidx.core.app.RemoteInput
 import com.cruisemesh.app.AppStore
-import com.cruisemesh.app.chat.ChatEvents
+import com.cruisemesh.app.chat.DraftStore
 import com.cruisemesh.app.chat.GroupSender
 import com.cruisemesh.app.chat.RealMeshSender
+import com.cruisemesh.app.chat.SendResult
 import com.cruisemesh.app.chat.UserIdHex
 import com.cruisemesh.app.identity.IdentityStore
 import com.cruisemesh.app.identity.TermsAcceptanceStore
@@ -49,40 +50,45 @@ class NotificationActionReceiver : BroadcastReceiver() {
         }
     }
 
-    /** Runs on [executor]. Mirrors the previous synchronous `onReceive` body exactly. */
-    private fun handleAction(
+    /** Runs on [executor]. */
+    internal fun handleAction(
         context: Context,
         action: String?,
         chatId: ByteArray,
         isGroup: Boolean,
         intent: Intent,
     ) {
-        val identity = IdentityStore.load(context) ?: return
-        val store = AppStore.get(context)
-
         when (action) {
             MessageNotifier.ACTION_REPLY -> {
                 val text = RemoteInput.getResultsFromIntent(intent)
                     ?.getCharSequence(MessageNotifier.REMOTE_INPUT_REPLY)?.toString()?.trim().orEmpty()
                 if (text.isEmpty()) return
-                if (isGroup) {
-                    store.getGroup(chatId)?.let { GroupSender(store, identity).sendText(it, text) }
-                } else {
-                    store.getContact(chatId)?.let { RealMeshSender(store, identity).sendText(it, text) }
+                val result = runCatching { sendReply(context, chatId, isGroup, text) }
+                    .onFailure { Log.e(TAG, "Could not send a notification reply", it) }
+                    .getOrDefault(SendResult.FAILED)
+                if (result != SendResult.STORED) {
+                    // The words exist nowhere else once this returns.
+                    DraftStore.keepUnsent(context, chatId, text)
+                    MessageNotifier.notifyReplyNotSent(context, chatId, isGroup)
+                    return
                 }
             }
             MessageNotifier.ACTION_MARK_READ -> {
-                val senderIds = if (isGroup) {
-                    store.getGroup(chatId)?.memberUserIds.orEmpty().filterNot { it.contentEquals(identity.userId) }
-                } else listOf(chatId)
-                for (senderId in senderIds) {
-                    val through = store.highestLamport(chatId, senderId)
-                    if (through > 0uL) store.recordOutgoingReceipt(chatId, senderId, 1u, through)
-                }
-                ChatEvents.notifyChatChanged(chatId)
+                val identity = IdentityStore.load(context) ?: return
+                ReadMarker.markRead(AppStore.get(context), identity.userId, chatId, isGroup)
             }
         }
         MessageNotifier.cancel(context, chatId)
+    }
+
+    private fun sendReply(context: Context, chatId: ByteArray, isGroup: Boolean, text: String): SendResult {
+        val identity = IdentityStore.load(context) ?: return SendResult.FAILED
+        val store = AppStore.get(context)
+        return if (isGroup) {
+            store.getGroup(chatId)?.let { GroupSender(store, identity).sendText(it, text) }
+        } else {
+            store.getContact(chatId)?.let { RealMeshSender(store, identity).sendText(it, text) }
+        } ?: SendResult.FAILED
     }
 
     companion object {

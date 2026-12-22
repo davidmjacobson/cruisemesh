@@ -106,7 +106,7 @@ object MessageNotifier {
             context = context,
             chatId = contact.userId,
             title = contact.name,
-            text = "${contact.name} added you. Say hi.",
+            text = context.getString(R.string.notification_friend_added, contact.name),
             deepLinkHex = UserIdHex.encode(contact.userId),
             isGroup = false,
         )
@@ -127,9 +127,10 @@ object MessageNotifier {
             context = context,
             chatId = group.id,
             title = group.name,
-            text = "$senderName: $text",
+            text = text,
             deepLinkHex = UserIdHex.encode(group.id),
             isGroup = true,
+            senderName = senderName,
         )
     }
 
@@ -171,6 +172,7 @@ object MessageNotifier {
         text: String,
         deepLinkHex: String,
         isGroup: Boolean,
+        senderName: String = title,
     ) {
         if (ChatMuteStore.isMuted(context, chatId)) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -182,7 +184,7 @@ object MessageNotifier {
         }
 
         val manager = context.getSystemService(NotificationManager::class.java)
-        ensureChannel(manager)
+        ensureChannel(context, manager)
 
         // FA9: the notification's identity is the (tag, id) pair, not id
         // alone -- deepLinkHex (already the routing key elsewhere) is a
@@ -192,19 +194,7 @@ object MessageNotifier {
         // [requestCodes] instead of a hash, for the same collision reason.
         val notificationTag = deepLinkHex
 
-        val tapIntent = Intent(context, MainActivity::class.java).apply {
-            putExtra(EXTRA_CHAT_USER_ID_HEX, deepLinkHex)
-            putExtra(EXTRA_CHAT_IS_GROUP, isGroup)
-            // Resume the existing task if the app is already running
-            // (launchMode="singleTop" routes this through onNewIntent).
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-        }
-        val contentIntent = PendingIntent.getActivity(
-            context,
-            requestCodes.requestCodeFor(deepLinkHex, "content"),
-            tapIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        val contentIntent = openChatIntent(context, deepLinkHex, isGroup)
 
         fun actionIntent(action: String, mutable: Boolean): PendingIntent {
             val intent = Intent(context, NotificationActionReceiver::class.java).apply {
@@ -219,28 +209,34 @@ object MessageNotifier {
                 PendingIntent.FLAG_UPDATE_CURRENT or if (mutable) PendingIntent.FLAG_MUTABLE else PendingIntent.FLAG_IMMUTABLE,
             )
         }
-        val sender = Person.Builder().setName(title).build()
-        val replyInput = RemoteInput.Builder(REMOTE_INPUT_REPLY).setLabel("Reply").build()
+        val sender = Person.Builder().setName(senderName).build()
+        // Everything still unread in this chat stays readable: a burst that
+        // arrives together after hours apart used to show only its last line.
+        val conversation = shownConversation(manager, notificationTag)
+            ?: NotificationCompat.MessagingStyle(
+                Person.Builder().setName(context.getString(R.string.ui_you)).build(),
+            )
+        conversation
+            .setConversationTitle(if (isGroup) title else null)
+            .setGroupConversation(isGroup)
+            .addMessage(text, System.currentTimeMillis(), sender)
+        val replyInput = RemoteInput.Builder(REMOTE_INPUT_REPLY).setLabel(context.getString(R.string.ui_reply)).build()
         val replyAction = NotificationCompat.Action.Builder(
             android.R.drawable.ic_menu_send,
-            "Reply",
+            context.getString(R.string.ui_reply),
             actionIntent(ACTION_REPLY, true),
         ).addRemoteInput(replyInput).build()
         val readAction = NotificationCompat.Action.Builder(
             android.R.drawable.ic_menu_view,
-            "Mark as read",
+            context.getString(R.string.ui_mark_as_read),
             actionIntent(ACTION_MARK_READ, false),
         ).build()
 
         val notification = NotificationCompat.Builder(context, MESSAGE_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_message)
             .setContentTitle(title)
-            .setContentText(text)
-            .setStyle(
-                NotificationCompat.MessagingStyle(Person.Builder().setName("You").build())
-                    .setConversationTitle(if (isGroup) title else null)
-                    .addMessage(text, System.currentTimeMillis(), sender),
-            )
+            .setContentText(if (isGroup) "$senderName: $text" else text)
+            .setStyle(conversation)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setContentIntent(contentIntent)
             .setAutoCancel(true)
@@ -250,6 +246,50 @@ object MessageNotifier {
             .build()
 
         manager.notify(notificationTag, MESSAGE_NOTIFICATION_ID, notification)
+    }
+
+    /** The conversation in this chat's notification, if one is still showing. */
+    private fun shownConversation(
+        manager: NotificationManager,
+        tag: String,
+    ): NotificationCompat.MessagingStyle? =
+        manager.activeNotifications
+            .firstOrNull { it.tag == tag && it.id == MESSAGE_NOTIFICATION_ID }
+            ?.let { NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(it.notification) }
+
+    /**
+     * Replaces the chat's notification after a reply typed into it could not be
+     * sent. The text is already back in the chat's composer; tapping opens it.
+     */
+    fun notifyReplyNotSent(context: Context, chatId: ByteArray, isGroup: Boolean) {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        ensureChannel(context, manager)
+        val tag = UserIdHex.encode(chatId)
+        val notification = NotificationCompat.Builder(context, MESSAGE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_message)
+            .setContentTitle(context.getString(R.string.notification_reply_not_sent))
+            .setContentText(context.getString(R.string.notification_reply_not_sent_body))
+            .setCategory(NotificationCompat.CATEGORY_ERROR)
+            .setContentIntent(openChatIntent(context, tag, isGroup))
+            .setAutoCancel(true)
+            .build()
+        manager.notify(tag, MESSAGE_NOTIFICATION_ID, notification)
+    }
+
+    private fun openChatIntent(context: Context, chatHex: String, isGroup: Boolean): PendingIntent {
+        val tapIntent = Intent(context, MainActivity::class.java).apply {
+            putExtra(EXTRA_CHAT_USER_ID_HEX, chatHex)
+            putExtra(EXTRA_CHAT_IS_GROUP, isGroup)
+            // Resume the existing task if the app is already running
+            // (launchMode="singleTop" routes this through onNewIntent).
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        return PendingIntent.getActivity(
+            context,
+            requestCodes.requestCodeFor(chatHex, "content"),
+            tapIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     /**
@@ -270,7 +310,7 @@ object MessageNotifier {
             return
         }
         val manager = context.getSystemService(NotificationManager::class.java)
-        ensureChannel(manager)
+        ensureChannel(context, manager)
 
         val tag = UserIdHex.encode(requesterUserId)
         val tapIntent = Intent(context, MainActivity::class.java).apply {
@@ -295,13 +335,13 @@ object MessageNotifier {
     }
 
     /** Idempotent: `createNotificationChannel` is a no-op for an existing id. */
-    private fun ensureChannel(manager: NotificationManager) {
+    private fun ensureChannel(context: Context, manager: NotificationManager) {
         val channel = NotificationChannel(
             MESSAGE_CHANNEL_ID,
-            "Messages",
+            context.getString(R.string.notification_messages_channel_name),
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
-            description = "Incoming CruiseMesh messages"
+            description = context.getString(R.string.notification_messages_channel_description)
         }
         manager.createNotificationChannel(channel)
     }

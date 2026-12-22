@@ -12,6 +12,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
@@ -128,6 +129,10 @@ fun ChatListScreen(
     connectivityWarning: ConnectivityWarning? = null,
     onConnectivityWarningClick: () -> Unit = {},
     onConnectivityWarningSecondaryClick: (() -> Unit)? = null,
+    historyResetNotice: Boolean = false,
+    onDismissHistoryReset: () -> Unit = {},
+    accountReplacedNotice: Boolean = false,
+    onDismissAccountReplaced: () -> Unit = {},
     ownCloneWarning: Boolean = false,
     onDismissOwnCloneWarning: () -> Unit = {},
     // Null once the checklist is finished or the card has been dismissed;
@@ -236,187 +241,228 @@ fun ChatListScreen(
             }
         }
     ) { innerPadding ->
-        Column(modifier = Modifier.padding(innerPadding).fillMaxSize()) {
-            if (connectivityWarning != null) {
-                ConnectivityWarningBanner(
-                    warning = connectivityWarning,
-                    onClick = onConnectivityWarningClick,
-                    onSecondaryClick = onConnectivityWarningSecondaryClick,
-                )
-            }
-            if (ownCloneWarning) {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                        Text(
-                            text = stringResource(R.string.ui_another_phone_is_using_your_backup),
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
+        // One list, warnings and cards included. Stacked above a list of their
+        // own they left it no room at all in landscape or at large text sizes.
+        val tipContext = LocalContext.current
+        // T15 phase 3: after Wi‑Fi has repeatedly dropped out from under a
+        // live mesh (see WifiDropPolicy), nudge the user to keep it on.
+        val showWifiTip by WifiTipStore.showTip.collectAsState()
+        // The one-time "it keeps working with no internet" hint, on the
+        // surface where the first friend actually turns up. The
+        // friend-added sheet offers it first, but that sheet is gone in a
+        // second if somebody swipes it; this is where it waits.
+        val showAirplaneHint by AirplaneDemoHintStore.showHint.collectAsState()
+        LazyColumn(
+            modifier = Modifier.padding(innerPadding).fillMaxSize(),
+            // Clear of the floating button, which would sit on the last chat.
+            contentPadding = PaddingValues(bottom = 88.dp),
+        ) {
+            // One item, always present: a warning that turned up as an item of
+            // its own would be inserted above the scroll position, unseen.
+            item(key = "header") {
+                Column {
+                    if (connectivityWarning != null) {
+                        ConnectivityWarningBanner(
+                            warning = connectivityWarning,
+                            onClick = onConnectivityWarningClick,
+                            onSecondaryClick = onConnectivityWarningSecondaryClick,
                         )
-                        Text(
-                            text = stringResource(R.string.ui_another_phone_is_using_your_backup_detail),
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(top = 4.dp),
+                    }
+                    if (historyResetNotice) {
+                        HomeNotice(
+                            title = stringResource(R.string.ui_message_history_was_reset),
+                            body = null,
+                            actionLabel = stringResource(R.string.ui_dismiss),
+                            onAction = onDismissHistoryReset,
                         )
-                        TextButton(
-                            onClick = onDismissOwnCloneWarning,
-                            modifier = Modifier.padding(top = 4.dp),
-                        ) {
-                            Text(stringResource(R.string.ui_this_is_my_only_phone))
-                        }
+                    }
+                    if (accountReplacedNotice) {
+                        HomeNotice(
+                            title = stringResource(R.string.ui_this_phone_has_a_new_account),
+                            body = stringResource(R.string.ui_this_phone_has_a_new_account_body),
+                            actionLabel = stringResource(R.string.ui_dismiss),
+                            onAction = onDismissAccountReplaced,
+                        )
+                    }
+                    if (ownCloneWarning) {
+                        HomeNotice(
+                            title = stringResource(R.string.ui_another_phone_is_using_your_backup),
+                            body = stringResource(R.string.ui_another_phone_is_using_your_backup_detail),
+                            actionLabel = stringResource(R.string.ui_this_is_my_only_phone),
+                            onAction = onDismissOwnCloneWarning,
+                        )
+                    }
+                    MeshStatusPill(
+                        text = meshStatusText,
+                        dotColor = meshStatusDotColor,
+                        onClick = onMeshStatusClick,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                    sailChecklistProgress?.let { progress ->
+                        SailChecklistCard(
+                            progress = progress,
+                            onClick = onSailChecklistClick,
+                            onDismiss = onDismissSailChecklist,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        )
+                    }
+                    if (showWifiTip) {
+                        KeepWifiOnTip(onDismiss = { WifiTipStore.dismiss(tipContext) })
+                    }
+                    if (ChatListLogic.showsAirplaneHint(showAirplaneHint, summaries)) {
+                        AirplaneDemoHint(
+                            onDismiss = { AirplaneDemoHintStore.dismiss(tipContext) },
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        )
                     }
                 }
             }
-
-            MeshStatusPill(
-                text = meshStatusText,
-                dotColor = meshStatusDotColor,
-                onClick = onMeshStatusClick,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-            )
-
-            sailChecklistProgress?.let { progress ->
-                SailChecklistCard(
-                    progress = progress,
-                    onClick = onSailChecklistClick,
-                    onDismiss = onDismissSailChecklist,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                )
-            }
-
-            // T15 phase 3: after Wi‑Fi has repeatedly dropped out from under a
-            // live mesh (see WifiDropPolicy), nudge the user to keep it on.
-            val tipContext = LocalContext.current
-            val showWifiTip by WifiTipStore.showTip.collectAsState()
-            if (showWifiTip) {
-                KeepWifiOnTip(onDismiss = { WifiTipStore.dismiss(tipContext) })
-            }
-            // The one-time "it keeps working with no internet" hint, on the
-            // surface where the first friend actually turns up. The
-            // friend-added sheet offers it first, but that sheet is gone in a
-            // second if somebody swipes it; this is where it waits.
-            val showAirplaneHint by AirplaneDemoHintStore.showHint.collectAsState()
-            if (ChatListLogic.showsAirplaneHint(showAirplaneHint, summaries)) {
-                AirplaneDemoHint(
-                    onDismiss = { AirplaneDemoHintStore.dismiss(tipContext) },
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                )
-            }
-
             if (summaries.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(horizontal = 32.dp),
+                item(key = "empty") { EmptyChatList(onAddFriendClick) }
+            }
+            // FA9: contentHashCode() is an Int -- two distinct chatIds
+            // can hash-collide, which LazyColumn's key must never do
+            // (duplicate keys crash). The full hex encoding is
+            // collision-free by construction.
+            items(summaries, key = { UserIdHex.encode(it.chatId) }) { summary ->
+                var showDeleteDialog by remember { mutableStateOf(false) }
+                var showRowMenu by remember { mutableStateOf(false) }
+
+                if (showDeleteDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showDeleteDialog = false },
+                        title = {
+                            Text(
+                                stringResource(
+                                    if (summary.isGroup) R.string.ui_delete_group else R.string.ui_delete_contact,
+                                ),
+                            )
+                        },
+                        text = {
+                            Text(
+                                stringResource(
+                                    if (summary.isGroup) R.string.ui_delete_group_history_question
+                                    else R.string.ui_delete_contact_history_question,
+                                ),
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                showDeleteDialog = false
+                                onDeleteSummary(summary)
+                            }) { Text(stringResource(R.string.ui_delete)) }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showDeleteDialog = false }) { Text(stringResource(R.string.ui_cancel)) }
+                        }
+                    )
+                }
+
+                Box(modifier = Modifier.animateItem()) {
+                    ChatRow(
+                        summary = summary,
+                        ownUserId = ownUserId,
+                        onClick = { onChatClick(summary) },
+                        onLongClick = { showRowMenu = true }
+                    )
+                    DropdownMenu(
+                        expanded = showRowMenu,
+                        onDismissRequest = { showRowMenu = false },
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(72.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.secondaryContainer),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                Icons.Default.Add,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.size(34.dp),
+                        if (summary.unreadCount > 0) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.ui_mark_as_read)) },
+                                onClick = {
+                                    showRowMenu = false
+                                    onMarkRead(summary)
+                                },
                             )
                         }
-                        Text(text = stringResource(R.string.ui_all_quiet_on_deck),
-                            style = MaterialTheme.typography.titleMedium,
-                            modifier = Modifier.padding(top = 18.dp),
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.ui_delete)) },
+                            onClick = {
+                                showRowMenu = false
+                                showDeleteDialog = true
+                            },
                         )
-                        Text(text = stringResource(R.string.ui_add_a_friend_to_start_messaging_over_bluetooth),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 6.dp),
-                        )
-                        Button(
-                            onClick = onNewChatClick,
-                            modifier = Modifier.padding(top = 16.dp)
-                        ) {
-                            Text(stringResource(R.string.ui_add_a_friend))
-                        }
                     }
                 }
-            } else {
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    // FA9: contentHashCode() is an Int -- two distinct chatIds
-                    // can hash-collide, which LazyColumn's key must never do
-                    // (duplicate keys crash). The full hex encoding is
-                    // collision-free by construction.
-                    items(summaries, key = { UserIdHex.encode(it.chatId) }) { summary ->
-                        var showDeleteDialog by remember { mutableStateOf(false) }
-                        var showRowMenu by remember { mutableStateOf(false) }
+            }
+        }
+    }
+}
 
-                        if (showDeleteDialog) {
-                            AlertDialog(
-                                onDismissRequest = { showDeleteDialog = false },
-                                title = {
-                                    Text(
-                                        stringResource(
-                                            if (summary.isGroup) R.string.ui_delete_group else R.string.ui_delete_contact,
-                                        ),
-                                    )
-                                },
-                                text = {
-                                    Text(
-                                        stringResource(
-                                            if (summary.isGroup) R.string.ui_delete_group_history_question
-                                            else R.string.ui_delete_contact_history_question,
-                                        ),
-                                    )
-                                },
-                                confirmButton = {
-                                    TextButton(onClick = {
-                                        showDeleteDialog = false
-                                        onDeleteSummary(summary)
-                                    }) { Text(stringResource(R.string.ui_delete)) }
-                                },
-                                dismissButton = {
-                                    TextButton(onClick = { showDeleteDialog = false }) { Text(stringResource(R.string.ui_cancel)) }
-                                }
-                            )
-                        }
+@Composable
+private fun EmptyChatList(onAddFriendClick: () -> Unit) {
+    Box(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 40.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(horizontal = 32.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.secondaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Default.Add,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(34.dp),
+                )
+            }
+            Text(text = stringResource(R.string.ui_all_quiet_on_deck),
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.padding(top = 18.dp),
+            )
+            Text(text = stringResource(R.string.ui_add_a_friend_to_start_messaging_over_bluetooth),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+            Button(
+                onClick = onAddFriendClick,
+                modifier = Modifier.padding(top = 16.dp)
+            ) {
+                Text(stringResource(R.string.ui_add_a_friend))
+            }
+        }
+    }
+}
 
-                        Box(modifier = Modifier.animateItem()) {
-                            ChatRow(
-                                summary = summary,
-                                ownUserId = ownUserId,
-                                onClick = { onChatClick(summary) },
-                                onLongClick = { showRowMenu = true }
-                            )
-                            DropdownMenu(
-                                expanded = showRowMenu,
-                                onDismissRequest = { showRowMenu = false },
-                            ) {
-                                if (summary.unreadCount > 0) {
-                                    DropdownMenuItem(
-                                        text = { Text(stringResource(R.string.ui_mark_as_read)) },
-                                        onClick = {
-                                            showRowMenu = false
-                                            onMarkRead(summary)
-                                        },
-                                    )
-                                }
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.ui_delete)) },
-                                    onClick = {
-                                        showRowMenu = false
-                                        showDeleteDialog = true
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
+@Composable
+private fun HomeNotice(title: String, body: String?, actionLabel: String, onAction: () -> Unit) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            if (body != null) {
+                Text(
+                    text = body,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+            TextButton(
+                onClick = onAction,
+                modifier = Modifier.padding(top = 4.dp),
+            ) {
+                Text(actionLabel)
             }
         }
     }
