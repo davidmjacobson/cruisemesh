@@ -815,7 +815,6 @@ mod tests {
             .prepare("SELECT * FROM media_blobs")
             .unwrap()
             .column_names()
-            .iter()
             .map(|name| name.to_string())
             .collect();
         assert!(
