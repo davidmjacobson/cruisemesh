@@ -15,13 +15,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -205,7 +210,9 @@ fun ChatListScreen(
             )
         },
         floatingActionButton = {
-            Box {
+            // Scaffold lifts this clear of the bottom inset only; on its side, a
+            // phone with navigation buttons has them along this edge instead.
+            Box(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.End))) {
                 FloatingActionButton(onClick = { showComposeMenu = true }) {
                     Icon(
                         Icons.Default.Add,
@@ -553,12 +560,12 @@ fun ChatRow(
                     )
                 } else if (summary.lastMessage != null) {
                     val isOwn = summary.lastMessage.senderUserId.contentEquals(ownUserId)
-                    val prefix = if (isOwn) "You: " else ""
-                    val content = ChatListLogic.previewText(
+                    val preview = ChatListLogic.previewText(
                         summary.lastMessage,
                         groupName = if (summary.isGroup) summary.title else null,
                     )
-                    
+                    val line = if (isOwn) stringResource(R.string.ui_own_message_preview, preview) else preview
+
                     if (isOwn) {
                         val tick = tickStatusFor(
                             summary.lastMessage.lamport,
@@ -579,7 +586,7 @@ fun ChatRow(
                     }
 
                     Text(
-                        text = prefix + content,
+                        text = line,
                         style = MaterialTheme.typography.bodyMedium.copy(
                             fontWeight = if (isUnread) FontWeight.Bold else FontWeight.Normal
                         ),

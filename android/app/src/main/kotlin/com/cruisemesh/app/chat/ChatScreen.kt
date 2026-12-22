@@ -322,7 +322,7 @@ fun ChatScreen(
         }
     }
 
-    fun showSendFailure(message: String = SEND_FAILURE_MESSAGE) =
+    fun showSendFailure(message: String = context.getString(R.string.ui_could_not_send_message)) =
         showSendFailureSnackbar(coroutineScope, snackbarHostState, message)
 
     fun sendVoiceFile(file: File, durationMs: Int) {

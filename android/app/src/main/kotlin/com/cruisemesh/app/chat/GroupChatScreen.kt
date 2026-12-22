@@ -171,7 +171,7 @@ fun GroupChatScreen(
         }
     }
 
-    fun showSendFailure(message: String = SEND_FAILURE_MESSAGE) =
+    fun showSendFailure(message: String = context.getString(R.string.ui_could_not_send_message)) =
         showSendFailureSnackbar(coroutineScope, snackbarHostState, message)
 
     fun stagePhoto(jpeg: ByteArray?) = stagePhotoOrWarn(context, jpeg) { pendingPhoto = it }
