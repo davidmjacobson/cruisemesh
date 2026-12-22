@@ -57156,6 +57156,27 @@ public func shouldResendLanEndpoint(previousSignature: String?, previousSentAtMs
 })
 }
 /**
+ * Whether a failed [`MessageStore::open`] describes the phone's condition
+ * rather than a damaged database: storage is full, another connection holds
+ * the lock, or the file cannot be read or written yet (iOS keeps it
+ * encrypted until the first unlock after a restart).
+ *
+ * A shell must keep the database file and try again when this is true.
+ * Setting the file aside and starting fresh is only right when it is false,
+ * because the history and contacts inside are otherwise intact.
+ *
+ * `error_text` is the text of the error `open` returned. The match is on
+ * SQLite's own fixed messages (`sqlite3_errstr`), which survive the trip
+ * through [`CoreError::Store`]; the result code does not.
+ */
+public func storeOpenFailureIsTemporary(errorText: String) -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_cruisemesh_core_fn_func_store_open_failure_is_temporary(
+        FfiConverterString.lower(errorText),$0
+    )
+})
+}
+/**
  * Verify the ticket signature and all bindings needed by the candidate.
  */
 public func verifyIntroductionTicket(ticket: IntroductionTicket, introducerSignPk: Data, expectedCandidateUserId: Data, expectedInviteeUserId: Data, expectedCandidatePolicyRevision: UInt64, nowMs: Int64)throws  -> Bool {
@@ -58381,6 +58402,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_func_should_resend_lan_endpoint() != 5099) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_cruisemesh_core_checksum_func_store_open_failure_is_temporary() != 18796) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_func_verify_introduction_ticket() != 3092) {
