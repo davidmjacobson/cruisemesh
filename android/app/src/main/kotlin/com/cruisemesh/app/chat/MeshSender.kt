@@ -6,6 +6,7 @@ import com.cruisemesh.app.media.AttachmentPayload
 import com.cruisemesh.app.media.KIND_ATTACHMENT_MANIFEST
 import com.cruisemesh.app.media.KIND_REACTION
 import com.cruisemesh.app.mesh.MeshRouter
+import com.cruisemesh.app.mesh.NewMail
 import com.cruisemesh.app.mesh.RelaySyncEvents
 import com.cruisemesh.app.mesh.encodeOutboundEnvelopeFrame
 import uniffi.cruisemesh_core.Contact
@@ -144,6 +145,7 @@ class RealMeshSender(
 
         val (chatId, ackedDelivered) = queued
         ChatEvents.notifyChatChanged(chatId)
+        NewMail.noteDirect(contact.userId, ackedDelivered)
         transmit.execute { transmitPending(contact, chatId, ackedDelivered, logLabel) }
         return SendResult.STORED
     }

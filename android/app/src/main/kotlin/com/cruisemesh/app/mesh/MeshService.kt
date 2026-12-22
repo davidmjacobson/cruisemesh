@@ -1592,6 +1592,7 @@ class MeshService : Service() {
         val gate = SprayPolicy.maySpray(peerUserId, address, CoreSprayTrigger.RECONNECT)
         if (!gate.allow) {
             Log.i(TAG, "Holding the resume burst for $address: ${gate.reason} (retry in ${gate.retryAfterMs}ms)")
+            NewMail.handOver(store, identity.userId, peerUserId, address)
             rearmGatedSpray(peerUserId, gate)
             return
         }
@@ -2458,6 +2459,7 @@ class MeshService : Service() {
 
         if (!gate.allow) {
             Log.i(TAG, "Holding the HELLO burst for $address: ${gate.reason} (retry in ${gate.retryAfterMs}ms)")
+            if (syncDeferralMs <= 0L) NewMail.handOver(store, identity.userId, userId, address)
             rearmGatedSpray(userId, gate)
             return
         }
