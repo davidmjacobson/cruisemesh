@@ -34,6 +34,7 @@ ignore = [
     { id = "RUSTSEC-2025-0141", reason = "bincode 1.x unmaintained, not a vulnerability. Transitive; replacing it is upstream's call. Reviewed at each release." },
     { id = "RUSTSEC-2024-0436", reason = "paste unmaintained, not a vulnerability. Transitive; replacing it is upstream's call. Reviewed at each release." },
     { id = "RUSTSEC-2026-0374", reason = "basic-toml unmaintained, not a vulnerability. Compile-time only: a dependency of the askama_derive proc-macro in uniffi 0.28's build tooling, with no runtime path into the shipped apps or relayd. Goes away with a uniffi upgrade. Reviewed at each release." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 miscalculates only on its AVX-512 backend, which it compiles only with a nightly compiler for x86_64. Not reachable: every shipped build (phones, relayd, Windows) uses stable Rust; only the unshipped fuzz harness uses nightly. The fix is 5.1, and crypto_box 0.9, the latest stable release, requires 4.x. Remove once crypto_box moves to 5.1. Reviewed at each release." },
     # Tauri messenger host (desktop/ui/src-tauri/Cargo.lock) only.
     { id = "RUSTSEC-2024-0370", reason = "proc-macro-error unmaintained, not a vulnerability. Compile-time only, via glib-macros in Tauri's Linux GTK stack; the shipped Windows build does not link it. Reviewed at each release." },
     { id = "RUSTSEC-2025-0075", reason = "unic-char-range unmaintained, not a vulnerability. Transitive via tauri-utils -> urlpattern 0.3; replacing it is upstream's call. Reviewed at each release." },
