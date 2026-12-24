@@ -87,7 +87,13 @@ enum BackupService {
             withIntermediateDirectories: true
         )
         try stageSanitizedDatabase(payload.sqlite, options: options)
-        IdentityStore.save(identity)
+        // Messages restored under somebody else's keys would be worse than no
+        // restore, so a refused write abandons the staged database.
+        let saved = IdentityStore.save(identity)
+        guard saved == errSecSuccess || saved == errSecMissingEntitlement else {
+            try? FileManager.default.removeItem(at: pendingDatabaseURL)
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(saved))
+        }
         if let name = payload.displayName { ProfileStore.saveDisplayName(name) }
         ProfilePhotoStore.restoreBackupBytes(payload.ownAvatar)
         ProfileStore.restoreOwnAvatarEpoch(payload.ownAvatarEpoch)

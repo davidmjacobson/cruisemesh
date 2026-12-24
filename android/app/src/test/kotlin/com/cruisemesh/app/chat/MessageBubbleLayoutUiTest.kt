@@ -125,6 +125,32 @@ class MessageBubbleLayoutUiTest {
         assertTrue("delivery failure should remain below the bubble", notice.top >= bubble.bottom)
     }
 
+    @Test
+    fun aTimeDoesNotStretchAShortMessage() {
+        val sentAt = 1_783_608_000_000L
+
+        compose.setContent {
+            CruiseMeshTheme {
+                MessageBubbleVisual(
+                    message = storedMessage(sentAt),
+                    isOwn = true,
+                    tick = TickStatus.READ,
+                    contactColor = null,
+                    shape = RoundedCornerShape(20.dp),
+                    showTimestamp = true,
+                    reactions = emptyList(),
+                    onReact = {},
+                )
+            }
+        }
+
+        val bubble = compose.onNodeWithTag(MESSAGE_BUBBLE_SURFACE_TEST_TAG, useUnmergedTree = true)
+            .fetchSemanticsNode().boundsInRoot
+        val limit = with(compose.density) { 300.dp.toPx() }
+
+        assertTrue("bubble should fit its text, was ${bubble.width} of $limit", bubble.width < limit * 0.7f)
+    }
+
     private fun storedMessage(timestamp: Long) = StoredMessage(
         chatId = byteArrayOf(1),
         senderUserId = byteArrayOf(2),

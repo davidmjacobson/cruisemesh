@@ -138,124 +138,6 @@ impl MessageStore {
         )
     }
 
-    /// Re-seal one locally authored message for a peer whose gap-aware digest
-    /// says it is missing that lamport, when the outbound queue no longer holds
-    /// the sealed copy. Both shells' digest responders reach this through
-    /// `queuedByLamport[lamport] ?: backfill(...)`.
-    ///
-    /// A queue row can be absent for three quite different reasons, and #283
-    /// made the difference matter. Before it, absence meant only "authored
-    /// before the outbound queue table existed", so re-sealing *and re-queuing*
-    /// was right. Now it can also mean "retired on proof of delivery" or
-    /// "retired because a newer generation of this snapshot kind superseded
-    /// it", and re-queuing those would undo the retirement on the next digest —
-    /// with the queue regrown, the relay uploader re-posting acknowledged mail,
-    /// and (before the identity fix below) a fresh random `msg_id` defeating
-    /// every dedupe set on both sides.
-    ///
-    /// So this function separates the two obligations that used to be one:
-    ///
-    /// * **Re-sealing is unconditional.** The peer asked for the lamport, and
-    ///   its digest watermark is the gap-aware contiguous one, so it genuinely
-    ///   may be missing a message our own MAX-based delivered watermark
-    ///   covers. Refusing to answer would strand the peer's contiguity
-    ///   permanently. The returned envelope is for immediate transmission on
-    ///   the link that asked.
-    /// * **Re-queuing is conditional**, on
-    ///   [`crate::outbound_retirement::backfill_rejoins_the_queue`]: only a row
-    ///   whose absence is unexplained — genuinely legacy, still undelivered,
-    ///   still the kind of thing the queue is for — goes back in. A repair copy
-    ///   never re-enters the relay-upload set or the standing spray set.
-    ///
-    /// The envelope's identity is the message's own persisted `msg_id`, not a
-    /// new random one, so a message re-sealed on ten successive digests carries
-    /// one id forever: the peer's seen-set dedupes it, and the once-per-session
-    /// hidden-kind offer bound in both shells (which is keyed on `msg_id`)
-    /// still bounds it. A pre-`msg_id` legacy row is given one and it is
-    /// written back, so the identity is durable from then on.
-    ///
-    /// A stable identity does mean a peer that already recorded this `msg_id`
-    /// as seen drops the retransmission. That is the point nearly everywhere —
-    /// a peer that holds the message needs no second copy, and the receive path
-    /// deliberately records an id only once handling reached a terminal state,
-    /// so an envelope whose store failed stays re-presentable. The one case it
-    /// costs anything is a peer that received the envelope and dropped it as
-    /// expired: it drops the re-seal too, until its bounded FIFO seen-set
-    /// evicts the id. That is the trade-off any stable identity makes, and the
-    /// alternative — a fresh random id on every digest — is precisely the
-    /// resend chatter the HELLO2 capability flags were introduced to stop.
-    ///
-    /// Its delivery expiry is [`crate::default_expiry`] from the authoring
-    /// timestamp — the flat default, deliberately not the per-kind authored
-    /// lifetime. The short ephemeral lifetimes are an authoring policy; applied
-    /// here they would hand back an envelope that expired the moment it was
-    /// built (a thirty-minute lifetime measured from a two-day-old timestamp),
-    /// which the shells would frame anyway and the recipient's inbound gate
-    /// would drop as expired — dead bytes on the most constrained link, and a
-    /// hole in the peer's stream that could never close. A stale endpoint
-    /// inside such an envelope is still refused: the payload's own validity
-    /// stamp owns that check (#278) and is untouched by this.
-    ///
-    /// Repeated calls return the already-persisted envelope when one exists.
-    pub fn backfill_pairwise_envelope(
-        &self,
-        identity: Identity,
-        contact: Contact,
-        message: StoredMessage,
-        reply_to_msg_id: Option<Vec<u8>>,
-    ) -> Result<AuthoredEnvelope, CoreError> {
-        // §9.4: re-sealing a message is authoring one, as far as the mesh can
-        // tell.
-        self.guard_link_gate(CoreLinkGatedAction::Author)?;
-        if !is_pairwise_kind(message.kind)
-            || message.chat_id != contact.user_id
-            || message.sender_user_id != identity.user_id
-        {
-            return Err(CoreError::Malformed(
-                "legacy message does not match pairwise author or contact".to_string(),
-            ));
-        }
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction().map_err(store_err)?;
-        let existing: Option<OutboundEnvelope> = tx
-            .query_row(
-                "SELECT msg_id, recipient_user_id, chat_id, sender_user_id, kind, lamport,
-                        timestamp, hop_ttl, expiry, recipient_hint, sealed
-                 FROM outbound_envelopes
-                 WHERE chat_id = ?1 AND sender_user_id = ?2 AND kind = ?3
-                   AND lamport = ?4 AND recipient_user_id = ?5",
-                params![
-                    &message.chat_id,
-                    &message.sender_user_id,
-                    message.kind as i64,
-                    message.lamport as i64,
-                    &contact.user_id,
-                ],
-                row_to_outbound,
-            )
-            .optional()
-            .map_err(store_err)?;
-        if let Some(envelope) = existing {
-            return Ok(authored(message, envelope, 0));
-        }
-        let msg_id = stable_backfill_msg_id(&tx, &message)?;
-        let envelope = build_pairwise_envelope(
-            identity,
-            &contact,
-            &message,
-            reply_to_msg_id.as_deref(),
-            message.timestamp,
-            msg_id,
-            default_expiry(message.timestamp),
-        )?;
-        record_authored_watermark(&tx, &message)?;
-        if backfill_rejoins_the_queue(&tx, &envelope)? {
-            queue_outbound_row(&tx, &envelope, message.timestamp)?;
-        }
-        tx.commit().map_err(store_err)?;
-        Ok(authored(message, envelope, 0))
-    }
-
     /// Assign, group-seal, and durably queue one shared group envelope.
     pub fn author_group_message(
         &self,
@@ -879,6 +761,182 @@ fn causal_timestamp_for_chat(
     Ok(causal_display_timestamp(newest, now_ms))
 }
 
+impl MessageStore {
+    /// Re-seal one locally authored message for a peer whose gap-aware digest
+    /// says it is missing that lamport, when the outbound queue no longer holds
+    /// the sealed copy. Reached through [`Self::digest_answer`].
+    ///
+    /// A queue row can be absent for three quite different reasons, and #283
+    /// made the difference matter. Before it, absence meant only "authored
+    /// before the outbound queue table existed", so re-sealing *and re-queuing*
+    /// was right. Now it can also mean "retired on proof of delivery" or
+    /// "retired because a newer generation of this snapshot kind superseded
+    /// it", and re-queuing those would undo the retirement on the next digest —
+    /// with the queue regrown, the relay uploader re-posting acknowledged mail,
+    /// and (before the identity fix below) a fresh random `msg_id` defeating
+    /// every dedupe set on both sides.
+    ///
+    /// So this function separates the two obligations that used to be one:
+    ///
+    /// * **Re-sealing is unconditional.** The peer asked for the lamport, and
+    ///   its digest watermark is the gap-aware contiguous one, so it genuinely
+    ///   may be missing a message our own MAX-based delivered watermark
+    ///   covers. Refusing to answer would strand the peer's contiguity
+    ///   permanently. The returned envelope is for immediate transmission on
+    ///   the link that asked.
+    /// * **Re-queuing is conditional**, on
+    ///   [`crate::outbound_retirement::backfill_rejoins_the_queue`]: only a row
+    ///   whose absence is unexplained — genuinely legacy, still undelivered,
+    ///   still the kind of thing the queue is for — goes back in. A repair copy
+    ///   never re-enters the relay-upload set or the standing spray set.
+    ///
+    /// The envelope's identity is the message's own persisted `msg_id`, not a
+    /// new random one, so a message re-sealed on ten successive digests carries
+    /// one id forever: the peer's seen-set dedupes it, and the once-per-session
+    /// hidden-kind offer bound in both shells (which is keyed on `msg_id`)
+    /// still bounds it. A pre-`msg_id` legacy row is given one and it is
+    /// written back, so the identity is durable from then on.
+    ///
+    /// A stable identity does mean a peer that already recorded this `msg_id`
+    /// as seen drops the retransmission. That is the point nearly everywhere —
+    /// a peer that holds the message needs no second copy, and the receive path
+    /// deliberately records an id only once handling reached a terminal state,
+    /// so an envelope whose store failed stays re-presentable. The one case it
+    /// costs anything is a peer that received the envelope and dropped it as
+    /// expired: it drops the re-seal too, until its bounded FIFO seen-set
+    /// evicts the id. That is the trade-off any stable identity makes, and the
+    /// alternative — a fresh random id on every digest — is precisely the
+    /// resend chatter the HELLO2 capability flags were introduced to stop.
+    ///
+    /// Its delivery expiry is [`crate::default_expiry`] -- the flat default,
+    /// deliberately not the per-kind authored lifetime, which would hand back
+    /// an endpoint hint that expired the moment it was built. A stale endpoint
+    /// inside such an envelope is still refused: the payload's own validity
+    /// stamp owns that check (#278) and is untouched by this.
+    ///
+    /// The lifetime runs from the authoring timestamp while that is still in
+    /// the future, and from `now_ms` once it is not, along with the day the
+    /// recipient hint is salted with. Counting an old message from its
+    /// authoring day built an envelope the recipient dropped on arrival: two
+    /// friends who met nine days later could never exchange it.
+    ///
+    /// `reply_to_msg_id` falls back to the one stored with the message, so a
+    /// repaired reply still quotes what it answers.
+    ///
+    /// Repeated calls return the already-persisted envelope when one exists.
+    pub fn backfill_pairwise_envelope(
+        &self,
+        identity: Identity,
+        contact: Contact,
+        message: StoredMessage,
+        reply_to_msg_id: Option<Vec<u8>>,
+        now_ms: i64,
+    ) -> Result<AuthoredEnvelope, CoreError> {
+        // §9.4: re-sealing a message is authoring one, as far as the mesh can
+        // tell.
+        self.guard_link_gate(CoreLinkGatedAction::Author)?;
+        if !is_pairwise_kind(message.kind)
+            || message.chat_id != contact.user_id
+            || message.sender_user_id != identity.user_id
+        {
+            return Err(CoreError::Malformed(
+                "legacy message does not match pairwise author or contact".to_string(),
+            ));
+        }
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction().map_err(store_err)?;
+        let existing: Option<OutboundEnvelope> = tx
+            .query_row(
+                "SELECT msg_id, recipient_user_id, chat_id, sender_user_id, kind, lamport,
+                        timestamp, hop_ttl, expiry, recipient_hint, sealed
+                 FROM outbound_envelopes
+                 WHERE chat_id = ?1 AND sender_user_id = ?2 AND kind = ?3
+                   AND lamport = ?4 AND recipient_user_id = ?5",
+                params![
+                    &message.chat_id,
+                    &message.sender_user_id,
+                    message.kind as i64,
+                    message.lamport as i64,
+                    &contact.user_id,
+                ],
+                row_to_outbound,
+            )
+            .optional()
+            .map_err(store_err)?;
+        if let Some(envelope) = existing {
+            if envelope.expiry > now_ms {
+                return Ok(authored(message, envelope, 0));
+            }
+            tx.execute(
+                "DELETE FROM outbound_envelopes WHERE msg_id = ?1",
+                params![envelope.msg_id],
+            )
+            .map_err(store_err)?;
+        }
+        let reply_to_msg_id = match reply_to_msg_id {
+            Some(id) => Some(id),
+            None => stored_reply_target(&tx, &message)?,
+        };
+        let routing_timestamp_ms = if default_expiry(message.timestamp) > now_ms {
+            message.timestamp
+        } else {
+            now_ms
+        };
+        let msg_id = stable_backfill_msg_id(&tx, &message)?;
+        let envelope = build_pairwise_envelope(
+            identity,
+            &contact,
+            &message,
+            reply_to_msg_id.as_deref(),
+            routing_timestamp_ms,
+            msg_id,
+            default_expiry(routing_timestamp_ms),
+        )?;
+        record_authored_watermark(&tx, &message)?;
+        if backfill_rejoins_the_queue(&tx, &envelope)? {
+            queue_outbound_row(&tx, &envelope, message.timestamp)?;
+            tx.execute(
+                "UPDATE messages SET outbound_expiry = ?5
+                 WHERE chat_id = ?1 AND sender_user_id = ?2 AND lamport = ?3
+                   AND sender_device_id = ?4",
+                params![
+                    message.chat_id,
+                    message.sender_user_id,
+                    message.lamport as i64,
+                    message.sender_device_id,
+                    envelope.expiry,
+                ],
+            )
+            .map_err(store_err)?;
+        }
+        tx.commit().map_err(store_err)?;
+        Ok(authored(message, envelope, 0))
+    }
+}
+
+/// The message a stored reply answers, for a re-seal that was not told.
+fn stored_reply_target(
+    tx: &Transaction<'_>,
+    message: &StoredMessage,
+) -> Result<Option<Vec<u8>>, CoreError> {
+    let target: Option<Option<Vec<u8>>> = tx
+        .query_row(
+            "SELECT reply_to_msg_id FROM messages
+             WHERE chat_id = ?1 AND sender_user_id = ?2 AND lamport = ?3
+               AND sender_device_id = ?4",
+            params![
+                message.chat_id,
+                message.sender_user_id,
+                message.lamport as i64,
+                message.sender_device_id,
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(store_err)?;
+    Ok(target.flatten())
+}
+
 /// Seal one pairwise envelope. `msg_id` and `expiry` are supplied rather than
 /// derived here because the two callers legitimately differ on both: authoring
 /// mints a fresh id and applies the per-kind [`authored_expiry`], while the
@@ -1092,8 +1150,8 @@ fn insert_authored_rows(
     tx.execute(
         "INSERT OR IGNORE INTO messages
             (chat_id, sender_user_id, sender_device_id, lamport, timestamp, kind, payload,
-             msg_id, reply_to_msg_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             msg_id, reply_to_msg_id, outbound_expiry)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             message.chat_id,
             message.sender_user_id,
@@ -1103,7 +1161,8 @@ fn insert_authored_rows(
             message.kind as i64,
             message.payload,
             envelope.msg_id,
-            reply_to_msg_id
+            reply_to_msg_id,
+            envelope.expiry
         ],
     )
     .map_err(store_err)?;

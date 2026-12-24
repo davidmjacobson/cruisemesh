@@ -9,12 +9,18 @@ import com.cruisemesh.app.identity.TermsAcceptanceStore
 
 private const val TAG = "BootReceiver"
 
-/** Restores the connected-device foreground service after an opted-in device reboot. */
+/**
+ * Restores the connected-device foreground service after an opted-in device
+ * reboot, and after an app update: Android stops the running service to install
+ * one, and nothing else would bring the phone back into the mesh until somebody
+ * opened the app.
+ */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        val updated = intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
+        if (!updated && intent.action != Intent.ACTION_BOOT_COMPLETED) return
         if (!TermsAcceptanceStore.isCurrentVersionAccepted(context)) {
-            Log.i(TAG, "Skipping mesh startup after boot until the current Terms of Use are accepted")
+            Log.i(TAG, "Skipping mesh startup until the current Terms of Use are accepted")
             return
         }
 
@@ -22,19 +28,20 @@ class BootReceiver : BroadcastReceiver() {
             ContextCompat.checkSelfPermission(context, it) == android.content.pm.PackageManager.PERMISSION_GRANTED
         }
         if (!shouldStartMeshAfterBoot(
-                autoStartEnabled = MeshStartupPreferences.isAutoStartEnabled(context),
+                // "Start after a restart" is about the phone, not about updates.
+                autoStartEnabled = updated || MeshStartupPreferences.isAutoStartEnabled(context),
                 meshEnabled = MeshStartupPreferences.isMeshEnabled(context),
                 permissionsGranted = permissionsGranted,
             )
         ) {
-            Log.i(TAG, "Skipping mesh startup after boot because startup policy did not allow it")
+            Log.i(TAG, "Skipping mesh startup because startup policy did not allow it")
             return
         }
 
         try {
             ContextCompat.startForegroundService(context, Intent(context, MeshService::class.java))
         } catch (e: RuntimeException) {
-            Log.w(TAG, "Android did not allow mesh startup after boot", e)
+            Log.w(TAG, "Android did not allow mesh startup", e)
         }
     }
 }

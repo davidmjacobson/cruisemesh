@@ -21,7 +21,7 @@ import kotlinx.coroutines.flow.asSharedFlow
  * exceeding the buffer) never silently drops an event either.
  */
 object ChatEvents {
-    private val _changes = MutableSharedFlow<ByteArray>(extraBufferCapacity = 16)
+    private val _changes = MutableSharedFlow<ByteArray>(extraBufferCapacity = 1024)
 
     /** Emits the `chatId` (DESIGN.md §7.1) of every chat whose stored messages just changed. */
     val changes: SharedFlow<ByteArray> = _changes.asSharedFlow()

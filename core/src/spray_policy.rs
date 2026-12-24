@@ -376,6 +376,14 @@ pub struct CoreSprayAdmission {
     pub reoffer_in_ms: i64,
 }
 
+/// Where one chat's not-yet-handed-over mail starts: every envelope this
+/// device authored in `chat_id` above `after_lamport`.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct CoreNewMail {
+    pub chat_id: Vec<u8>,
+    pub after_lamport: u64,
+}
+
 // ---------------------------------------------------------------------------
 // Set digest
 // ---------------------------------------------------------------------------
@@ -449,6 +457,9 @@ struct PeerState {
     journaled_quiet_rounds: Option<u32>,
     /// Per-lane record of the last set actually sprayed, and when.
     lanes: [LaneState; 3],
+    /// Mail written for this peer that no reconnect has handed over yet. One
+    /// entry per chat; see [`CoreSprayPolicy::note_new_mail`].
+    new_mail: Vec<CoreNewMail>,
     /// Last time anything touched this record; drives retention pruning.
     touched_at_ms: i64,
 }
@@ -465,6 +476,7 @@ impl PeerState {
             quiet_rounds: 0,
             journaled_quiet_rounds: None,
             lanes: [LaneState::default(); 3],
+            new_mail: Vec::new(),
             touched_at_ms: now_ms,
         }
     }
@@ -1115,6 +1127,69 @@ impl CoreSprayPolicy {
         let _ = self.allowance(&mut state, &link_key, now_ms);
     }
 
+    /// The person using this device wrote something for this peer.
+    ///
+    /// The cadence gate exists because a reconnect on its own says nothing new,
+    /// and holds the whole exchange for up to a minute. A message written since
+    /// the last exchange *is* new, and two people passing in a corridor may not
+    /// have that minute. So the mail is remembered here and handed over by
+    /// [`Self::take_new_mail`] on the next reconnect the gate holds back.
+    ///
+    /// Call it for what a person sends, never for profile, endpoint or receipt
+    /// traffic: what keeps this from reopening issue #280 is that each entry
+    /// costs somebody a tap on Send.
+    pub fn note_new_mail(
+        &self,
+        peer_key: String,
+        chat_id: Vec<u8>,
+        after_lamport: u64,
+        now_ms: i64,
+    ) {
+        let mut state = self.locked();
+        Self::prune(&mut state, now_ms, self.config.retention_ms);
+        let peer = state
+            .peers
+            .entry(peer_key)
+            .or_insert_with(|| PeerState::new(now_ms));
+        peer.touched_at_ms = now_ms;
+        match peer
+            .new_mail
+            .iter_mut()
+            .find(|mail| mail.chat_id == chat_id)
+        {
+            Some(mail) => mail.after_lamport = mail.after_lamport.min(after_lamport),
+            None => peer.new_mail.push(CoreNewMail {
+                chat_id,
+                after_lamport,
+            }),
+        }
+    }
+
+    /// Mail to hand this peer now, although [`Self::may_spray`] refused the
+    /// exchange. Empty when nothing was written since the last hand-over, which
+    /// is what every reconnect of a flapping link gets.
+    ///
+    /// Taking it forgets it, so a flapping link cannot replay it; a caller that
+    /// could not send must note it again. The cadence is neither consulted nor
+    /// armed, and a link with no burst allowance left keeps its mail for later.
+    pub fn take_new_mail(
+        &self,
+        peer_key: String,
+        link_key: String,
+        now_ms: i64,
+    ) -> Vec<CoreNewMail> {
+        let mut state = self.locked();
+        let target = MIN_USEFUL_BURST_BYTES.min(self.config.link_burst_bytes);
+        if self.allowance(&mut state, &link_key, now_ms) < target {
+            return Vec::new();
+        }
+        state
+            .peers
+            .get_mut(&peer_key)
+            .map(|peer| std::mem::take(&mut peer.new_mail))
+            .unwrap_or_default()
+    }
+
     /// A plan has been built. Which of its lanes go on the radio, and what does
     /// that cost?
     ///
@@ -1424,6 +1499,41 @@ mod tests {
                 "claimed first contact at {now}ms must be downgraded"
             );
         }
+    }
+
+    #[test]
+    fn mail_written_while_apart_crosses_on_a_held_back_reconnect_once() {
+        let policy = fast_policy();
+        let take = |now| policy.take_new_mail(PEER.into(), LINK.into(), now);
+        policy.note_digest_sent(PEER.into(), LINK.into(), 0);
+        assert!(take(10).is_empty(), "a bare reconnect earns nothing");
+
+        policy.note_new_mail(PEER.into(), vec![1], 7, 20);
+        policy.note_new_mail(PEER.into(), vec![1], 9, 21);
+        policy.note_new_mail(PEER.into(), vec![2], 3, 22);
+        let gate = spray(&policy, CoreSprayTrigger::FirstContact, 30);
+        assert!(!gate.allow, "the exchange itself stays gated");
+        let mail = |chat, after_lamport| CoreNewMail {
+            chat_id: vec![chat],
+            after_lamport,
+        };
+        assert_eq!(take(30), vec![mail(1, 7), mail(2, 3)]);
+
+        assert!(take(40).is_empty(), "churn must not replay it");
+        assert!(!spray(&policy, CoreSprayTrigger::Reconnect, 40).allow);
+    }
+
+    #[test]
+    fn a_link_with_no_allowance_keeps_its_new_mail() {
+        let policy = CoreSprayPolicy::default();
+        policy.note_new_mail(PEER.into(), vec![1], 0, 0);
+        policy.note_bytes_queued(LINK.into(), LINK_BURST_BYTES, 0);
+        assert!(policy.take_new_mail(PEER.into(), LINK.into(), 1).is_empty());
+        let later = 1_000 * (MIN_USEFUL_BURST_BYTES / LINK_DRAIN_BYTES_PER_SEC + 1) as i64;
+        assert_eq!(
+            policy.take_new_mail(PEER.into(), LINK.into(), later).len(),
+            1
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@ package com.cruisemesh.app.mesh
 
 import android.os.SystemClock
 import com.cruisemesh.app.chat.UserIdHex
+import uniffi.cruisemesh_core.CoreNewMail
 import uniffi.cruisemesh_core.CoreSprayAdmission
 import uniffi.cruisemesh_core.CoreSprayGate
 import uniffi.cruisemesh_core.CoreSprayPlanShape
@@ -70,6 +71,15 @@ object SprayPolicy {
     fun noteDigestSent(peerUserId: ByteArray, address: String, nowMs: Long = nowMs()) {
         core.noteDigestSent(UserIdHex.encode(peerUserId), address, nowMs)
     }
+
+    /** Somebody wrote to this peer in [chatId]; see [NewMail]. */
+    fun noteNewMail(peerUserId: ByteArray, chatId: ByteArray, afterLamport: ULong, nowMs: Long = nowMs()) {
+        core.noteNewMail(UserIdHex.encode(peerUserId), chatId, afterLamport, nowMs)
+    }
+
+    /** What to hand this peer although its exchange is held back. Taking it forgets it. */
+    fun takeNewMail(peerUserId: ByteArray, address: String, nowMs: Long = nowMs()): List<CoreNewMail> =
+        core.takeNewMail(UserIdHex.encode(peerUserId), address, nowMs)
 
     /**
      * A plan is built; which of its lanes go on the radio?

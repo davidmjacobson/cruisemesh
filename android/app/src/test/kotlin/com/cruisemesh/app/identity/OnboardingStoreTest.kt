@@ -58,4 +58,30 @@ class OnboardingStoreTest {
 
         assertEquals(true, OnboardingStore.permissionsStepDone(context))
     }
+
+    private val database get() = context.filesDir.resolve("cruisemesh.sqlite")
+
+    @Test
+    fun `creating the message store does not count as finishing setup`() {
+        database.delete()
+        OnboardingStore.recordBeforeStoreIsCreated(context)
+        database.writeBytes(ByteArray(1))
+        try {
+            OnboardingStore.recordBeforeStoreIsCreated(context)
+            assertEquals(false, OnboardingStore.isCompleted(context))
+        } finally {
+            database.delete()
+        }
+    }
+
+    @Test
+    fun `an install that already had messages is not sent through setup`() {
+        database.writeBytes(ByteArray(1))
+        try {
+            OnboardingStore.recordBeforeStoreIsCreated(context)
+            assertEquals(true, OnboardingStore.isCompleted(context))
+        } finally {
+            database.delete()
+        }
+    }
 }

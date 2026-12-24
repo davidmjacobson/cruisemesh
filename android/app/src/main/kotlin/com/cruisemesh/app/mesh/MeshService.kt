@@ -86,6 +86,11 @@ private const val LAN_HEALTH_INTERVAL_MS = 30_000L
 // `should_redigest`); this only sets the polling granularity.
 private const val DIGEST_MAINTENANCE_INTERVAL_MS = 60_000L
 
+// How long, and how often, a service started before the account can be read
+// waits for it: five minutes in all.
+private const val ACCOUNT_RETRY_MS = 10_000L
+private const val MAX_ACCOUNT_RETRIES = 30
+
 internal fun bluetoothAudioConnectedFromProfileState(state: Int): Boolean? = when (state) {
     BluetoothProfile.STATE_CONNECTED -> true
     BluetoothProfile.STATE_DISCONNECTED -> false
@@ -518,6 +523,7 @@ class MeshService : Service() {
     private val radioPowerRunnable = object : Runnable {
         override fun run() {
             refreshCarryQueueSignal()
+            restartRefusedMeshRoles()
             if (running) relayMainHandler.postDelayed(this, RADIO_POWER_CHECK_INTERVAL_MS)
         }
     }
@@ -562,6 +568,11 @@ class MeshService : Service() {
                 }
             }
         }
+    }
+
+    private var accountRetries = 0
+    private val accountRetryRunnable = Runnable {
+        if (!running) onStartCommand(null, 0, 0)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -618,21 +629,33 @@ class MeshService : Service() {
             return START_NOT_STICKY
         }
 
+        // MainActivity creates the identity on first launch, well before the
+        // mesh can be started (DESIGN.md §6.2); this service never does. What
+        // it can meet, mostly when Android starts it with nobody watching, is a
+        // Keystore or a disk that is not ready. Stopping for good on the first
+        // refusal would leave the phone out of the mesh until somebody happened
+        // to open the app, so it stays in the foreground and asks again.
         val loadedIdentity = IdentityStore.load(this)
-        if (loadedIdentity == null) {
-            // Shouldn't happen in practice -- MainActivity generates and
-            // persists an identity on first launch, well before the mesh
-            // can be started (DESIGN.md §6.2) -- but sealing/opening
-            // requires one, so there's nothing useful this service can do
-            // without it.
+        val openedStore = runCatching { AppStore.get(this) }
+            .onFailure { Log.e(TAG, "The message database cannot be opened right now", it) }
+            .getOrNull()
+        if (loadedIdentity == null || openedStore == null) {
+            relayMainHandler.removeCallbacks(accountRetryRunnable)
+            if (accountRetries < MAX_ACCOUNT_RETRIES) {
+                accountRetries += 1
+                Log.w(TAG, "Account not readable yet; retry $accountRetries of $MAX_ACCOUNT_RETRIES")
+                relayMainHandler.postDelayed(accountRetryRunnable, ACCOUNT_RETRY_MS)
+                return START_STICKY
+            }
             MeshRuntimeStatus.markStopped()
-            Log.e(TAG, "No identity persisted; stopping mesh service")
+            Log.e(TAG, "Account not readable; stopping mesh service")
             stopSelf()
             return START_NOT_STICKY
         }
+        accountRetries = 0
         identity = loadedIdentity
         MeshRouter.setLocalUserId(loadedIdentity.userId)
-        store = AppStore.get(this)
+        store = openedStore
         // specs/multi-device-v1.md §10 step 5: a device its person removed does
         // not come back up. Core's gate would refuse everything this service
         // does anyway, but a foreground notification saying the mesh is running
@@ -849,6 +872,7 @@ class MeshService : Service() {
         cancelLanHealth()
         cancelDigestMaintenance()
         cancelRadioPowerChecks()
+        relayMainHandler.removeCallbacks(accountRetryRunnable)
         // A debounced failover resume can still be pending on relayMainHandler.
         // Its posted callback re-checks `running` (already false above) before
         // submitting anything to storeExecutor, so it cannot outlive this;
@@ -1000,6 +1024,23 @@ class MeshService : Service() {
      * see them as "already running" and never rebuild. The [stopMeshRoles] here
      * nulls those handles first so the following start creates fresh ones.
      */
+    /**
+     * Android can refuse the GATT server or the scanner, typically in the
+     * moments after Bluetooth comes back on, and reports nothing later. Both
+     * starts are no-ops for a role that is up, so asking again is safe.
+     */
+    private fun restartRefusedMeshRoles() {
+        if (!running || !meshRolesRunning || !isBluetoothOn() || !LinkVisibility.mayAdvertise()) return
+        if (!peripheral.isRunning) {
+            Log.w(TAG, "Peripheral role is not running; starting it again")
+            peripheral.start()
+        }
+        if (!central.isRunning) {
+            Log.w(TAG, "Central role is not running; starting it again")
+            central.start()
+        }
+    }
+
     private fun restartMeshRoles() {
         stopMeshRoles()
         startMeshRoles()
@@ -1551,6 +1592,7 @@ class MeshService : Service() {
         val gate = SprayPolicy.maySpray(peerUserId, address, CoreSprayTrigger.RECONNECT)
         if (!gate.allow) {
             Log.i(TAG, "Holding the resume burst for $address: ${gate.reason} (retry in ${gate.retryAfterMs}ms)")
+            NewMail.handOver(store, identity.userId, peerUserId, address)
             rearmGatedSpray(peerUserId, gate)
             return
         }
@@ -2417,6 +2459,7 @@ class MeshService : Service() {
 
         if (!gate.allow) {
             Log.i(TAG, "Holding the HELLO burst for $address: ${gate.reason} (retry in ${gate.retryAfterMs}ms)")
+            if (syncDeferralMs <= 0L) NewMail.handOver(store, identity.userId, userId, address)
             rearmGatedSpray(userId, gate)
             return
         }
@@ -2788,9 +2831,6 @@ class MeshService : Service() {
             queuedBytes += envelopeProcessor?.syncReceiptsFirst(identity, contact, address) ?: 0L
             queuedBytes += envelopeProcessor?.syncGroupReceiptsToPeer(identity, contact, address) ?: 0L
             val peerHasThrough = DigestSync.throughLamportForSelf(entries, identity.userId)
-            val queuedByLamport = store
-                .outboundEnvelopesAfter(contact.userId, identity.userId, peerHasThrough)
-                .associateBy { it.lamport }
             // Same once-per-session bound as the core spray plan, and asked
             // the same way -- per kind. A peer that lacks the bit for a kind
             // never advances its DELIVERED watermark past that kind, so this
@@ -2799,19 +2839,24 @@ class MeshService : Service() {
             val alreadyOffered =
                 MeshRouter.hiddenOfferedFor(address).mapTo(mutableSetOf(), UserIdHex::encode)
             val newlyOffered = mutableListOf<ByteArray>()
-            val missing = store.messagesAfter(contact.userId, identity.userId, peerHasThrough)
-            for (message in missing) {
-                val outbound = queuedByLamport[message.lamport] ?: backfillOutboundAuthoredEnvelope(identity, contact, message)
-                if (outbound != null) {
-                    if (
-                        coreIsHiddenSprayKind(outbound.kind) &&
-                        !MeshRouter.peerAcksHiddenKind(address, outbound.kind)
-                    ) {
-                        if (UserIdHex.encode(outbound.msgId) in alreadyOffered) continue
-                        newlyOffered += outbound.msgId
-                    }
-                    queuedBytes += sendStoredOutboundEnvelope(address, outbound)
+            // Core decides what they lack, including what is worth sending
+            // again (`digest_answer.rs`).
+            val missing = try {
+                store.digestAnswer(identity, contact, peerHasThrough, System.currentTimeMillis())
+            } catch (error: CoreException) {
+                Log.w(TAG, "Could not work out what $address is missing", error)
+                emptyList()
+            }
+            for (outbound in missing) {
+                if (
+                    coreIsHiddenSprayKind(outbound.kind) &&
+                    !MeshRouter.peerAcksHiddenKind(address, outbound.kind)
+                ) {
+                    if (UserIdHex.encode(outbound.msgId) in alreadyOffered) continue
+                    newlyOffered += outbound.msgId
                 }
+                GossipState.seenIds.record(outbound.msgId)
+                queuedBytes += sendStoredOutboundEnvelope(address, outbound)
             }
             MeshRouter.recordHiddenOffered(address, newlyOffered)
             // New peers advertise per-group watermarks. Old clients never do,
@@ -2875,49 +2920,16 @@ class MeshService : Service() {
             if (skipAnsweredGroups && groupDigestAnswers.answered(address, group.id)) continue
             if (!group.memberUserIds.any { it.contentEquals(peerUserId) }) continue
             if (!group.memberUserIds.any { it.contentEquals(identity.userId) }) continue
-            val envelopes = store.outboundEnvelopesAfter(group.id, identity.userId, afterLamport)
-            for (envelope in envelopes) {
-                // Pairwise invites are only useful to their intended recipient;
-                // group-sealed text has recipientUserId = group.id.
-                if (envelope.kind == KIND_GROUP_INVITE &&
-                    !envelope.recipientUserId.contentEquals(peerUserId)
-                ) {
-                    continue
-                }
-                queuedBytes += sendStoredOutboundEnvelope(address, envelope)
-            }
+            val envelopes = store.groupDigestAnswer(
+                group.id,
+                identity.userId,
+                peerUserId,
+                afterLamport,
+                System.currentTimeMillis(),
+            )
+            for (envelope in envelopes) queuedBytes += sendStoredOutboundEnvelope(address, envelope)
         }
         return queuedBytes
-    }
-
-    /**
-     * Re-seals one locally authored chat-stream message the outbound queue no
-     * longer holds a sealed copy of, so this peer's digest can be answered for
-     * that lamport.
-     *
-     * Core decides what happens to the rebuilt envelope beyond being returned
-     * here (`outbound_retirement.rs`, #283). A row can be missing because it
-     * predates the outbound-envelope table, because a delivered receipt retired
-     * it, or because a newer generation of a snapshot kind superseded it; only
-     * the first belongs back in the queue, and only core knows which case this
-     * is. This function never assumes: it asks, sends what comes back, and
-     * leaves the queue to the store. The returned `msgId` is the message's own
-     * persisted id, so [GossipState.seenIds] and the `alreadyOffered` bound in
-     * [respondToDigest] both keep recognising a retransmission as one.
-     */
-    private fun backfillOutboundAuthoredEnvelope(
-        identity: Identity,
-        contact: Contact,
-        message: StoredMessage,
-    ): OutboundEnvelope? {
-        val authored = try {
-            store.backfillPairwiseEnvelope(identity, contact, message, null)
-        } catch (error: CoreException) {
-            Log.w(TAG, "Unable to backfill legacy authored envelope", error)
-            return null
-        }
-        GossipState.seenIds.record(authored.envelope.msgId)
-        return authored.envelope
     }
 
     /** Sends one previously persisted outbound envelope on the exact link [address]. */

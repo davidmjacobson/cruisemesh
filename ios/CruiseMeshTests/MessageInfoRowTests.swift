@@ -126,7 +126,7 @@ final class MessageInfoRowTests: XCTestCase {
             outboundExpiryMs: expiry,
             nowMs: nowMs
         )
-        XCTAssertEqual(rows[2], .labeled(label: "Status", value: "Not delivered — expired"))
+        XCTAssertEqual(rows[2], .labeled(label: "Status", value: "Not delivered. It will be sent when your phones are near each other."))
     }
 
     func testOwnMessageWithoutDeliveryConfirmationOmitsArrivalSentence() {

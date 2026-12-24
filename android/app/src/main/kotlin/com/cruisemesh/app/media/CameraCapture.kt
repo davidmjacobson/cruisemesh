@@ -16,6 +16,9 @@ import java.io.File
  */
 fun createCameraCaptureUri(context: Context): Uri {
     val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+    // Full-size originals nobody reads again once the message copy is made.
+    val dayAgo = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+    dir.listFiles()?.filter { it.lastModified() < dayAgo }?.forEach { it.delete() }
     val file = File(dir, "capture-${System.currentTimeMillis()}.jpg")
     return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
 }

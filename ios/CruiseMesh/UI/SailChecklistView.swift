@@ -283,6 +283,9 @@ struct SailChecklistCardView: View {
             }
             Spacer(minLength: 0)
             Button("Dismiss") { onDismiss() }
+                // In a list row a default-style button answers taps anywhere
+                // on the row, which would dismiss the card when opening it.
+                .buttonStyle(.borderless)
                 .font(.caption.weight(.semibold))
                 .accessibilityIdentifier("home.dismiss-sail-checklist")
         }

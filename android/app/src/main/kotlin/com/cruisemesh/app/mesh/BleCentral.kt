@@ -16,6 +16,7 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.ParcelUuid
 import android.util.Log
 import com.cruisemesh.app.chat.UserIdHex
@@ -230,6 +231,15 @@ class BleCentral(
     private val workerThread = HandlerThread("BleCentral-worker").apply { start() }
     private val handler = Handler(workerThread.looper)
 
+    // Scan lifecycle only, like every caller of [start], [stop] and
+    // [setScanDutyMode]; [scanner] and [scanFailures] are confined to it.
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var scanFailures = 0
+    private val rescanRunnable = Runnable { restartScan() }
+
+    /** Whether a scan has been started and not stopped. */
+    val isRunning: Boolean get() = scanner != null
+
     // Per-address pending "connect is taking too long" timer, keyed the same
     // way as [connections] so a watchdog can always be found and cancelled
     // by address alone. Guarded by [lock].
@@ -270,6 +280,7 @@ class BleCentral(
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            scanFailures = 0
             val device = result.device
             val record = result.scanRecord
             val ownInstanceData = record?.getServiceData(ParcelUuid(MeshConstants.SERVICE_UUID))
@@ -345,6 +356,13 @@ class BleCentral(
 
         override fun onScanFailed(errorCode: Int) {
             Log.w(TAG, "Scan failed: $errorCode")
+            // The scan with these settings is already running after all.
+            if (errorCode == SCAN_FAILED_ALREADY_STARTED) return
+            mainHandler.post {
+                if (scanner == null) return@post
+                scanFailures += 1
+                scheduleRescan(RadioRetry.delayMs(scanFailures))
+            }
         }
     }
 
@@ -508,8 +526,10 @@ class BleCentral(
         }
         synchronized(lock) { connectAdmission.startSession() }
         scanner = nextScanner
+        scanFailures = 0
         try {
             nextScanner.startScan(listOf(buildScanFilter()), buildScanSettings(), scanCallback)
+            scheduleRescan(RadioRetry.SCAN_REFRESH_MS)
         } catch (error: RuntimeException) {
             scanner = null
             synchronized(lock) { connectAdmission.stopSession() }
@@ -577,10 +597,26 @@ class BleCentral(
             activeScanner.stopScan(scanCallback)
         } catch (e: Exception) {
             Log.w(TAG, "restartScan: stopScan failed (adapter likely off): ${e.message}")
+            scanFailures += 1
+            scheduleRescan(RadioRetry.delayMs(scanFailures))
             return
         }
-        activeScanner.startScan(listOf(buildScanFilter()), buildScanSettings(), scanCallback)
+        try {
+            activeScanner.startScan(listOf(buildScanFilter()), buildScanSettings(), scanCallback)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "restartScan: startScan failed (adapter likely off): ${e.message}")
+            scanFailures += 1
+            scheduleRescan(RadioRetry.delayMs(scanFailures))
+            return
+        }
         Log.i(TAG, "restartScan: applied scan duty mode $currentScanMode")
+        // A refusal arrives later, through onScanFailed, and replaces this.
+        scheduleRescan(RadioRetry.SCAN_REFRESH_MS)
+    }
+
+    private fun scheduleRescan(delayMs: Long) {
+        mainHandler.removeCallbacks(rescanRunnable)
+        mainHandler.postDelayed(rescanRunnable, delayMs)
     }
 
     fun stop() {
@@ -593,6 +629,7 @@ class BleCentral(
             Log.w(TAG, "stopScan during stop() failed (adapter likely off): ${e.message}")
         }
         scanner = null
+        mainHandler.removeCallbacks(rescanRunnable)
         // Drop queued connect tasks. A task already inside connectGatt is
         // invalidated by stopSession and closes its returned GATT instead of
         // publishing it back into a stopped central.

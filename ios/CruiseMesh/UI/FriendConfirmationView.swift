@@ -269,6 +269,7 @@ struct AirplaneDemoHint: View {
                 .font(.callout)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Got it", action: onDismiss)
+                .buttonStyle(.borderless)
                 .font(.callout)
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }

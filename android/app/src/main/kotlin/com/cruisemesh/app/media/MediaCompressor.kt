@@ -3,6 +3,8 @@ package com.cruisemesh.app.media
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
 import android.net.Uri
 import android.util.Log
@@ -130,7 +132,26 @@ object MediaCompressor {
         return matrix
     }
 
-    private fun compressJpeg(bitmap: Bitmap): ByteArray? {
+    private fun compressJpeg(source: Bitmap): ByteArray? {
+        // JPEG has no transparency and turns it black, which makes a
+        // screenshot or sticker with dark writing unreadable.
+        val bitmap = if (source.hasAlpha()) flattenOnWhite(source) else source
+        return try {
+            compressOpaque(bitmap)
+        } finally {
+            if (bitmap !== source) bitmap.recycle()
+        }
+    }
+
+    private fun flattenOnWhite(source: Bitmap): Bitmap =
+        Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888).also {
+            Canvas(it).apply {
+                drawColor(Color.WHITE)
+                drawBitmap(source, 0f, 0f, null)
+            }
+        }
+
+    private fun compressOpaque(bitmap: Bitmap): ByteArray? {
         var quality = START_QUALITY
         var smallest: ByteArray? = null
         do {

@@ -381,7 +381,7 @@ struct GroupChatView: View {
             statusMessage = String(localized: "That voice message is too long to send. Try a shorter one.")
             return
         }
-        sender.sendAttachment(
+        let result = sender.sendAttachment(
             group: activeGroup,
             attachment: AttachmentPayload(
                 mediaType: .audio,
@@ -391,6 +391,10 @@ struct GroupChatView: View {
             ),
             replyToMsgId: replyingTo.flatMap { replyMetadata[replyMessageKey($0)]?.msgId }
         )
+        guard result == .stored else {
+            statusMessage = String(localized: "Could not save that voice message")
+            return
+        }
         replyingTo = nil
         reload()
     }
@@ -699,7 +703,7 @@ private struct GroupMessageRow: View {
                             .foregroundStyle(contactColor)
                             .padding(.leading, 6)
                     }
-                    VStack(alignment: .leading, spacing: 6) {
+                    ChatBubbleLayout(spacing: 6) {
                         if let quoted {
                             QuotedMessageBlock(
                                 preview: quoted,
@@ -744,7 +748,6 @@ private struct GroupMessageRow: View {
                             )
                         }
                         HStack(spacing: 5) {
-                            Spacer(minLength: 0)
                             Text(timeLabel)
                                 .font(.caption2)
                                 .foregroundStyle(
@@ -754,6 +757,7 @@ private struct GroupMessageRow: View {
                                 SignalTickView(status: tick, tint: .white)
                             }
                         }
+                        .chatBubbleFooter()
                     }
                         .padding(10)
                         // Same as ChatView: composite the translucent contact

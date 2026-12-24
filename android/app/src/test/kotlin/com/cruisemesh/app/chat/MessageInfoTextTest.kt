@@ -132,6 +132,24 @@ class MessageInfoTextTest {
     }
 
     @Test
+    fun anUndeliveredMessagePastItsExpiryShowsTheUndeliveredText() {
+        fun status(expiryMs: Long) = labelValue(
+            messageInfoRows(
+                message(),
+                isOwn = true,
+                tick = TickStatus.SENT,
+                outboundExpiryMs = expiryMs,
+                undeliveredText = "Not delivered",
+                nowMs = 1_000L,
+            ),
+            "Status",
+        )?.value
+
+        assertTrue(status(expiryMs = 1_000L) == "Not delivered")
+        assertTrue(status(expiryMs = 1_001L)?.startsWith("Still trying") == true)
+    }
+
+    @Test
     fun groupMessageInfoListsPerMemberStatusAndSkipsLateJoiners() {
         val author = byteArrayOf(1)
         val alice = byteArrayOf(2)
