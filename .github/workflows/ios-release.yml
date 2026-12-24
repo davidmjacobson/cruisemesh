@@ -52,8 +52,40 @@ on:
 permissions:
   contents: read
 
+env:
+  IOS_BUNDLE_ID: com.cruisemesh.app
+  # The app's numeric Apple ID, as in its App Store link. Not a secret.
+  IOS_APPLE_ID: "6789561040"
+
 jobs:
+  # Seconds on Linux, so a refusal from Apple shows its real reason without
+  # waiting for a Mac. Also runs on a manual `distribute: no` rehearsal; it
+  # only reads.
+  app-store-preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the App Store Connect key can see the app
+        env:
+          ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
+          ASC_API_ISSUER_ID: ${{ secrets.ASC_API_ISSUER_ID }}
+          ASC_API_KEY_P8: ${{ secrets.ASC_API_KEY_P8 }}
+        run: |
+          set -eo pipefail
+          if [ -z "$ASC_API_KEY_P8" ]; then
+            echo "::warning::No App Store Connect key here; the release job decides whether that is fatal."
+            exit 0
+          fi
+          key="$RUNNER_TEMP/asc-key.p8"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s' "$ASC_API_KEY_P8" > "$key")
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --disable-pip-version-check pyjwt cryptography requests
+          "$RUNNER_TEMP/venv/bin/python" tools/asc_preflight.py \
+            "$key" "$ASC_API_KEY_ID" "$ASC_API_ISSUER_ID" "$IOS_BUNDLE_ID" "$IOS_APPLE_ID"
+
   release:
+    needs: app-store-preflight
     runs-on: macos-latest
     env:
       # The one switch every signing/upload step gates on. A tag push is, by
