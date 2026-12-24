@@ -562,7 +562,7 @@ struct ChatView: View {
             statusMessage = String(localized: "That voice message is too long to send. Try a shorter one.")
             return
         }
-        sender.sendAttachment(
+        let result = sender.sendAttachment(
             contact: contact,
             attachment: AttachmentPayload(
                 mediaType: .audio,
@@ -572,6 +572,10 @@ struct ChatView: View {
             ),
             replyToMsgId: replyingTo.flatMap { replyMetadata[replyMessageKey($0)]?.msgId }
         )
+        guard result == .stored else {
+            statusMessage = String(localized: "Could not save that voice message")
+            return
+        }
         replyingTo = nil
         reload()
     }
@@ -830,7 +834,7 @@ private struct MessageBubbleView: View {
         HStack {
             if isOwn { Spacer(minLength: 40) }
             VStack(alignment: isOwn ? .trailing : .leading, spacing: 4) {
-                VStack(alignment: .leading, spacing: 6) {
+                ChatBubbleLayout(spacing: 6) {
                     if let quoted {
                         QuotedMessageBlock(
                             preview: quoted,
@@ -844,7 +848,6 @@ private struct MessageBubbleView: View {
                     content
                     if grouping.showTimestamp || tick != nil {
                         HStack(spacing: 5) {
-                            Spacer(minLength: 0)
                             if grouping.showTimestamp {
                                 Text(timeLabel)
                                     .font(.caption2)
@@ -856,6 +859,7 @@ private struct MessageBubbleView: View {
                                 SignalTickView(status: tick, tint: isOwn ? .white : .secondary)
                             }
                         }
+                        .chatBubbleFooter()
                     }
                 }
                 .padding(10)
@@ -1055,11 +1059,11 @@ struct ComposerReachNotice: View {
         case .fine:
             return nil
         case .repliesCannotReachMe:
-            return "Your messages will reach \(contactName), but their replies only arrive when you're near each other. Set up a Shore Pass to get replies anywhere."
+            return "Your messages will reach \(contactName), but their replies only arrive when you're near each other or on the same Wi-Fi. Set up a Shore Pass to get replies anywhere."
         case .theyCannotBeReached:
-            return "Messages you send \(contactName) while you're apart wait in your family's Shore Pass mailbox until their phone picks them up. If their phone isn't set up with your pass, they'll wait until you're near each other."
+            return "Messages you send \(contactName) while you're apart wait in your family's Shore Pass mailbox until their phone picks them up. If their phone isn't set up with your pass, they'll wait until you're near each other or on the same Wi-Fi."
         case .neitherDirectionWorks:
-            return String(localized: "Neither phone has a Shore Pass, so messages only cross when you're near each other. Either of you can set one up.")
+            return String(localized: "Neither phone has a Shore Pass, so messages only cross when you're near each other or on the same Wi-Fi. Either of you can set one up.")
         }
     }
 
@@ -1067,6 +1071,13 @@ struct ComposerReachNotice: View {
         if let text {
             Text(text)
                 .font(.caption)
+                // This line never scrolls, so at the largest text sizes it
+                // took a third of the chat and was still cut off. Stop it
+                // growing there, always show all of it, and offer the full
+                // size on a long press as system bars do.
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityShowsLargeContentViewer { Text(text) }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
@@ -1184,7 +1195,7 @@ func messageInfoRows(
     rows.append(.labeled(label: "Time", value: sentAt))
 
     if isOwn, tick == .sent, let expiry = outboundExpiryMs, expiry <= nowMs {
-        rows.append(.labeled(label: "Status", value: "Not delivered — expired"))
+        rows.append(.labeled(label: "Status", value: String(localized: "Not delivered. It will be sent when your phones are near each other.")))
     } else if isOwn, tick == .sent, let expiry = outboundExpiryMs {
         rows.append(.labeled(
             label: "Status",

@@ -2,6 +2,7 @@ package com.cruisemesh.app.chat
 
 import android.util.Log
 import com.cruisemesh.app.mesh.MeshRouter
+import com.cruisemesh.app.mesh.NewMail
 import com.cruisemesh.app.mesh.RelaySyncEvents
 import com.cruisemesh.app.mesh.encodeOutboundEnvelopeFrame
 import uniffi.cruisemesh_core.Contact
@@ -181,6 +182,7 @@ class GroupSender(
 
         val (chatId, authored) = queued
         ChatEvents.notifyChatChanged(chatId)
+        NewMail.noteGroup(chatId, group.memberUserIds, identity.userId, authored.message.lamport)
         publishGroupFrame(logLabel, authored)
         return SendResult.STORED
     }

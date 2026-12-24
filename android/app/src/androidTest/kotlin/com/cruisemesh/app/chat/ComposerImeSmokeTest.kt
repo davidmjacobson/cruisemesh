@@ -1,6 +1,8 @@
 package com.cruisemesh.app.chat
 
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.items
@@ -23,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.cruisemesh.app.mesh.ReachabilityLevel
 import com.cruisemesh.app.ui.CruiseMeshTheme
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -32,6 +35,14 @@ import uniffi.cruisemesh_core.Contact
 class ComposerImeSmokeTest {
     @get:Rule
     val compose = createAndroidComposeRule<ComponentActivity>()
+
+    /** The window MainActivity gives these screens; the default pans instead. */
+    @Before
+    fun matchMainActivityWindow() = compose.activity.runOnUiThread {
+        compose.activity.enableEdgeToEdge()
+        @Suppress("DEPRECATION")
+        compose.activity.window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+    }
 
     @Test
     fun keyboardDoesNotHideSendAction() {

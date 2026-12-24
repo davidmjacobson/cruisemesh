@@ -35,53 +35,9 @@ struct FriendsView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    if !FriendsOfFriendsStore.isEnabled() {
-                        Text("Friends-of-friends introductions are off in Profile.")
-                            .foregroundStyle(.secondary)
-                    } else if groupedSuggestions.isEmpty {
-                        Text("Suggestions appear after your friends' phones sync.")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        if groupedSuggestions.filter({ $0.1[0].state == 0 }).count > 1 {
-                            Button("Add all (\(groupedSuggestions.filter { $0.1[0].state == 0 }.count))") {
-                                showAddAllConfirmation = true
-                            }
-                        }
-                        ForEach(groupedSuggestions.indices, id: \.self) { index in
-                            let sources = groupedSuggestions[index].1
-                            let suggestion = sources[0]
-                            let mutualNames = sources.compactMap {
-                                (try? AppStore.get().getContact(userId: $0.introducerUserId))?.name
-                            }
-                            HStack {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(suggestion.candidate.name)
-                                    Text("Through \(mutualNames.isEmpty ? "a mutual friend" : mutualNames.joined(separator: ", "))")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button(suggestion.state == 1 ? "Requested" : "Add") {
-                                    request(suggestion)
-                                }
-                                .disabled(suggestion.state != 0)
-                                Button(role: .destructive) {
-                                    try? AppStore.get().setFriendSuggestionState(
-                                        candidateUserId: suggestion.candidate.userId,
-                                        state: 2
-                                    )
-                                    reload()
-                                } label: {
-                                    Image(systemName: "xmark")
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                    }
-                } header: {
-                    Text("Friends of friends")
-                }
+                // Suggestions lead only when there are some. With none, the
+                // first thing here should be the way to add somebody.
+                if !groupedSuggestions.isEmpty { suggestionsSection }
                 // A request that is never answered must not be visible only as
                 // a notification that has since been swiped away.
                 if !pendingShared.isEmpty {
@@ -128,6 +84,10 @@ struct FriendsView: View {
                         Spacer()
                         Button("Preview friend") { submitPaste() }
                     }
+                    // Two default-style buttons in one list row both fire on a
+                    // tap anywhere in it: Paste would preview, and Preview
+                    // would first replace what was typed.
+                    .buttonStyle(.borderless)
                     // XCUITest cannot reliably typeText into this multi-line
                     // field on the headless CI simulator (no keyboard focus).
                     // Seed + focus through the same bindings the human path
@@ -144,6 +104,7 @@ struct FriendsView: View {
                         .accessibilityIdentifier("friends.uitest-seed-card")
                     }
                 }
+                if groupedSuggestions.isEmpty { suggestionsSection }
                 Section("Friends") {
                     if contacts.isEmpty {
                         VStack(spacing: 8) {
@@ -286,6 +247,58 @@ struct FriendsView: View {
             }
             .accessibilityIdentifier("screen.friends")
             .onReceive(ChatEvents.subject.receive(on: DispatchQueue.main)) { _ in reload() }
+        }
+    }
+
+    @ViewBuilder
+    private var suggestionsSection: some View {
+        Section {
+            if !FriendsOfFriendsStore.isEnabled() {
+                Text("Friends-of-friends introductions are off in Profile.")
+                    .foregroundStyle(.secondary)
+            } else if groupedSuggestions.isEmpty {
+                Text("Suggestions appear after your friends' phones sync.")
+                    .foregroundStyle(.secondary)
+            } else {
+                if groupedSuggestions.filter({ $0.1[0].state == 0 }).count > 1 {
+                    Button("Add all (\(groupedSuggestions.filter { $0.1[0].state == 0 }.count))") {
+                        showAddAllConfirmation = true
+                    }
+                }
+                ForEach(groupedSuggestions.indices, id: \.self) { index in
+                    let sources = groupedSuggestions[index].1
+                    let suggestion = sources[0]
+                    let mutualNames = sources.compactMap {
+                        (try? AppStore.get().getContact(userId: $0.introducerUserId))?.name
+                    }
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(suggestion.candidate.name)
+                            Text("Through \(mutualNames.isEmpty ? "a mutual friend" : mutualNames.joined(separator: ", "))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button(suggestion.state == 1 ? "Requested" : "Add") {
+                            request(suggestion)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(suggestion.state != 0)
+                        Button(role: .destructive) {
+                            try? AppStore.get().setFriendSuggestionState(
+                                candidateUserId: suggestion.candidate.userId,
+                                state: 2
+                            )
+                            reload()
+                        } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+        } header: {
+            Text("Friends of friends")
         }
     }
 

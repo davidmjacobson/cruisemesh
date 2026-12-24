@@ -1,5 +1,8 @@
 package com.cruisemesh.app.chat
 
+import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.channels.Channel
 import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -116,14 +119,15 @@ fun GroupChatScreen(
         mutableStateOf(store.groupReceiptState(group.id, ownUserId, group.memberUserIds))
     }
     var draft by remember(group.id) { mutableStateOf(DraftStore.load(context, group.id)) }
-    var pendingPhoto by remember { mutableStateOf<ByteArray?>(null) }
+    var pendingPhoto by rememberStagedPhoto(group.id)
     var viewerPhoto by remember(group.id) { mutableStateOf<ByteArray?>(null) }
     var reactionDetails by remember(group.id) { mutableStateOf<GroupReactionDetails?>(null) }
     // The staged photo currently open in the markup editor, or null when it is
     // closed (specs/photo-markup.md).
     var drawingPhoto by remember { mutableStateOf<ByteArray?>(null) }
     var isMuted by remember(group.id) { mutableStateOf(ChatMuteStore.isMuted(context, group.id)) }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    // Saved: Android often drops this app while the camera is in front of it.
+    var pendingCameraUri by rememberSaveable { mutableStateOf<Uri?>(null) }
     var showDetails by remember { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
     var renameDraft by remember(group.id) { mutableStateOf(group.name) }
@@ -136,10 +140,26 @@ fun GroupChatScreen(
     val coroutineScope = rememberCoroutineScope()
     val voiceRecorder = remember { VoiceRecorder(context) }
 
+    // Off the main thread and collapsed, for the reason ChatScreen gives.
+    val reloadRequests = remember(group.id) { Channel<Unit>(Channel.CONFLATED) }
     fun reload() {
-        messages = store.messagesForChat(currentGroup.id)
-        store.getGroup(currentGroup.id)?.let { currentGroup = it }
-        receiptState = store.groupReceiptState(currentGroup.id, ownUserId, currentGroup.memberUserIds)
+        reloadRequests.trySend(Unit)
+    }
+    LaunchedEffect(group.id) {
+        for (request in reloadRequests) {
+            val shown = currentGroup
+            val (freshGroup, freshMessages, freshReceipts) = withContext(Dispatchers.IO) {
+                val latest = store.getGroup(shown.id) ?: shown
+                Triple(
+                    latest,
+                    store.messagesForChat(latest.id),
+                    store.groupReceiptState(latest.id, ownUserId, latest.memberUserIds),
+                )
+            }
+            currentGroup = freshGroup
+            messages = freshMessages
+            receiptState = freshReceipts
+        }
     }
 
     fun tickFor(message: StoredMessage): TickStatus? {
@@ -151,9 +171,16 @@ fun GroupChatScreen(
         }
     }
 
-    fun showSendFailure() = showSendFailureSnackbar(coroutineScope, snackbarHostState)
+    fun showSendFailure(message: String = context.getString(R.string.ui_could_not_send_message)) =
+        showSendFailureSnackbar(coroutineScope, snackbarHostState, message)
 
     fun stagePhoto(jpeg: ByteArray?) = stagePhotoOrWarn(context, jpeg) { pendingPhoto = it }
+
+    fun preparePhoto(uri: Uri) {
+        coroutineScope.launch {
+            stagePhoto(withContext(Dispatchers.IO) { MediaCompressor.compressImageUri(context, uri) })
+        }
+    }
 
     fun sendVoiceFile(file: java.io.File, durationMs: Int) {
         val bytes = readVoiceMemoBytes(context, file) ?: return
@@ -174,20 +201,21 @@ fun GroupChatScreen(
             replyingTo = null
             reload()
         } else {
-            showSendFailure()
+            // The recording is already gone, so "still here" would be wrong.
+            showSendFailure(context.getString(R.string.ui_could_not_send_voice_message))
         }
     }
 
     val galleryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia(),
-    ) { uri -> if (uri != null) stagePhoto(MediaCompressor.compressImageUri(context, uri)) }
+    ) { uri -> if (uri != null) preparePhoto(uri) }
 
     val cameraLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.TakePicture(),
     ) { success ->
         val uri = pendingCameraUri
         pendingCameraUri = null
-        if (success && uri != null) stagePhoto(MediaCompressor.compressImageUri(context, uri))
+        if (success && uri != null) preparePhoto(uri)
     }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -432,7 +460,15 @@ fun GroupChatScreen(
                     // stop() drains the recorder's buffered tail off the UI thread,
                     // then delivers the finalized file back on the main thread.
                     voiceRecorder.stop { result ->
-                        result?.let { (file, durationMs) -> sendVoiceFile(file, durationMs) }
+                        if (result != null) {
+                            sendVoiceFile(result.first, result.second)
+                        } else {
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.ui_voice_recording_failed),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     }
                 },
                 onCancelVoice = { voiceRecorder.cancel() },
@@ -502,7 +538,7 @@ fun GroupChatScreen(
                             ?.takeIf { it.isNotBlank() }
                         val isUnknownMember = !memberId.contentEquals(ownUserId) && memberContactName == null
                         val memberName = if (memberId.contentEquals(ownUserId)) {
-                            "You"
+                            stringResource(R.string.ui_you)
                         } else {
                             memberContactName ?: ChatListLogic.unknownGroupMemberLabel(
                                 formatUserId(memberId),

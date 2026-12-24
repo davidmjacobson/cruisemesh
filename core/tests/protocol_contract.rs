@@ -1102,7 +1102,13 @@ fn queue_01_proof_of_delivery_shrinks_the_advertised_set() {
         .find(|message| message.lamport == covered_through)
         .expect("the covered message row must survive its envelope");
     let rebuilt = store
-        .backfill_pairwise_envelope(me.clone(), peer_contact.clone(), rebuildable.clone(), None)
+        .backfill_pairwise_envelope(
+            me.clone(),
+            peer_contact.clone(),
+            rebuildable.clone(),
+            None,
+            now_ms,
+        )
         .expect("backfill");
     contract_assert!(
         id,
@@ -1118,7 +1124,7 @@ fn queue_01_proof_of_delivery_shrinks_the_advertised_set() {
     // re-post acknowledged mail: the rule would hold for minutes at a time and
     // never longer.
     let rebuilt_again = store
-        .backfill_pairwise_envelope(me.clone(), peer_contact, rebuildable, None)
+        .backfill_pairwise_envelope(me.clone(), peer_contact, rebuildable, None, now_ms)
         .expect("backfill twice");
     contract_assert!(
         id,

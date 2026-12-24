@@ -51,7 +51,7 @@ object BackupService {
         options: BackupContentOptions = defaultContentOptions(),
     ): ByteArray {
         val identity = IdentityStore.load(context)
-            ?: throw IllegalStateException("No identity on this device to back up")
+            ?: throw IOException(context.getString(R.string.ui_account_cannot_be_read))
         val snapshotFile = java.io.File.createTempFile("cruisemesh-backup-", ".sqlite", context.cacheDir)
         snapshotFile.delete()
         val sqliteBytes = try {
@@ -133,15 +133,20 @@ object BackupService {
         // heap the encrypted backup + decrypted sqlite already fill most of
         // the process, and `File.readBytes()` of an ~88 MiB store OOMs
         // (Pixel 10, 2026-08-07).
-        installSanitizedMessageStore(context, payload.sqlite, options)
+        //
+        // The account goes in between the checks and the swap. Saved after it,
+        // a refused write would leave the restored messages under this phone's
+        // own keys; saved before the checks, a damaged file would change the
+        // account and restore nothing.
+        installSanitizedMessageStore(context, payload.sqlite, options) {
+            // Re-wrap the restored keys under THIS device's fresh Keystore key.
+            IdentityStore.save(context, identity, durable = true)
+        }
 
         // Every preference write below must be durable. The caller restarts by
         // hard-exiting the process, which outruns an `apply()` and used to drop
         // the restored identity, display name and relay endpoint on the floor,
         // leaving a phone with its old messages but a brand-new `user_id`.
-        //
-        // Re-wrap the restored keys under THIS device's fresh Keystore key.
-        IdentityStore.save(context, identity, durable = true)
         payload.displayName?.let { ProfileStore.saveDisplayName(context, it, durable = true) }
         ProfilePhotoStore.restoreBackupBytes(context, payload.ownAvatar)
         ProfileStore.restoreOwnAvatarEpoch(context, payload.ownAvatarEpoch)
@@ -271,11 +276,13 @@ object BackupService {
         context: Context,
         sqlite: ByteArray,
         options: BackupContentOptions,
+        beforeSwap: () -> Unit,
     ) {
         val sqliteFile = context.filesDir.resolve(STORE_FILENAME)
-        clearMessageStoreSiblings(context)
 
         if (sqlite.isEmpty()) {
+            beforeSwap()
+            clearMessageStoreSiblings(context)
             sqliteFile.takeIf { it.exists() }?.delete()
             return
         }
@@ -298,6 +305,8 @@ object BackupService {
                     "connectionEvents=${report.removedConnectionEventCount}",
             )
 
+            beforeSwap()
+            clearMessageStoreSiblings(context)
             // Prefer a same-filesystem rename (zero extra heap). Fall back to a
             // streamed copy if rename is refused (cross-device, or dest open).
             sqliteFile.takeIf { it.exists() }?.delete()

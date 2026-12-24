@@ -23,6 +23,12 @@ object DraftStore {
         }
     }
 
+    /** Puts [text] into the chat's composer, after anything already typed there. */
+    fun keepUnsent(context: Context, chatId: ByteArray, text: String) {
+        val typed = load(context, chatId)
+        save(context, chatId, if (typed.isBlank()) text else "$typed\n$text")
+    }
+
     private fun key(chatId: ByteArray): String =
         Base64.encodeToString(chatId, Base64.NO_WRAP or Base64.URL_SAFE)
 }

@@ -816,6 +816,7 @@ final class MeshController: ObservableObject, @unchecked Sendable {
             receiptType: ReceiptType.read,
             throughLamport: through
         )
+        AppBadge.refresh()
         _ = queueOutgoingReceiptForRelay(
             identity: identity,
             contact: contact,
@@ -852,6 +853,7 @@ final class MeshController: ObservableObject, @unchecked Sendable {
             )
             emitGroupReceiptsToAuthor(group: group, authorUserId: senderUserId, identity: identity)
         }
+        AppBadge.refresh()
     }
 
     // MARK: - Frames
@@ -1620,6 +1622,7 @@ final class MeshController: ObservableObject, @unchecked Sendable {
         )
         guard gate.allow else {
             log.info("Holding the HELLO burst for \(address, privacy: .public): retry in \(gate.retryAfterMs)ms")
+            NewMail.handOver(store: store, ownUserId: identity.userId, peerUserId: userId, address: address)
             rearmGatedSpray(peerUserId: userId, gate: gate)
             refreshNearby()
             return
@@ -1752,6 +1755,7 @@ final class MeshController: ObservableObject, @unchecked Sendable {
         )
         guard gate.allow else {
             log.info("Holding the resume burst for \(route.1, privacy: .public): retry in \(gate.retryAfterMs)ms")
+            NewMail.handOver(store: store, ownUserId: identity.userId, peerUserId: peerUserId, address: route.1)
             rearmGatedSpray(peerUserId: peerUserId, gate: gate)
             return
         }
@@ -2061,12 +2065,6 @@ final class MeshController: ObservableObject, @unchecked Sendable {
             queuedBytes += syncReceiptsFirst(identity: identity, contact: contact, address: address)
             queuedBytes += syncGroupReceiptsToPeer(identity: identity, contact: contact, address: address)
             let peerHasThrough = DigestSync.throughLamportForSelf(entries: entries, ownUserId: identity.userId)
-            let queued = (try? store.outboundEnvelopesAfter(
-                chatId: contact.userId,
-                senderUserId: identity.userId,
-                afterLamport: peerHasThrough
-            )) ?? []
-            let byLamport = Dictionary(uniqueKeysWithValues: queued.map { ($0.lamport, $0) })
             // Same once-per-session bound as the core spray plan, and asked
             // the same way -- per kind. A peer that lacks the bit for a kind
             // never advances its DELIVERED watermark past that kind, so this
@@ -2074,23 +2072,23 @@ final class MeshController: ObservableObject, @unchecked Sendable {
             // expiry; a kind the peer does advertise is untouched.
             let alreadyOffered = Set(MeshRouter.hiddenOfferedFor(address: address))
             var newlyOffered: [Data] = []
-            let missing = (try? store.messagesAfter(
-                chatId: contact.userId,
-                senderUserId: identity.userId,
-                afterLamport: peerHasThrough
+            // Core decides what they lack, including what is worth sending
+            // again (`digest_answer.rs`).
+            let missing = (try? store.digestAnswer(
+                identity: identity,
+                contact: contact,
+                peerHasThrough: peerHasThrough,
+                nowMs: Int64(Date().timeIntervalSince1970 * 1_000)
             )) ?? []
-            for message in missing {
-                let outbound = byLamport[message.lamport]
-                    ?? backfillOutbound(identity: identity, contact: contact, message: message)
-                if let outbound {
-                    if coreIsHiddenSprayKind(kind: outbound.kind),
-                       !MeshRouter.peerAcksHiddenKind(address: address, kind: outbound.kind) {
-                        if alreadyOffered.contains(outbound.msgId) { continue }
-                        newlyOffered.append(outbound.msgId)
-                    }
-                    if MeshRouter.sendToAddress(address: address, frame: encodeOutboundEnvelopeFrame(outbound)) {
-                        queuedBytes += outbound.sealed.count
-                    }
+            for outbound in missing {
+                if coreIsHiddenSprayKind(kind: outbound.kind),
+                   !MeshRouter.peerAcksHiddenKind(address: address, kind: outbound.kind) {
+                    if alreadyOffered.contains(outbound.msgId) { continue }
+                    newlyOffered.append(outbound.msgId)
+                }
+                GossipState.seenIds.record(msgId: outbound.msgId)
+                if MeshRouter.sendToAddress(address: address, frame: encodeOutboundEnvelopeFrame(outbound)) {
+                    queuedBytes += outbound.sealed.count
                 }
             }
             MeshRouter.recordHiddenOffered(address: address, msgIds: newlyOffered)
@@ -4083,16 +4081,14 @@ final class MeshController: ObservableObject, @unchecked Sendable {
                groupDigestAnswers.contains(groupDigestAnswerKey(peerUserId: peerUserId, groupId: group.id)) {
                 continue
             }
-            let envelopes = (try? store.outboundEnvelopesAfter(
-                chatId: group.id,
-                senderUserId: identity.userId,
-                afterLamport: afterLamport
+            let envelopes = (try? store.groupDigestAnswer(
+                groupId: group.id,
+                ownUserId: identity.userId,
+                peerUserId: peerUserId,
+                peerHasThrough: afterLamport,
+                nowMs: Int64(Date().timeIntervalSince1970 * 1_000)
             )) ?? []
             for envelope in envelopes {
-                if envelope.kind == ProtocolKind.groupInvite,
-                   envelope.recipientUserId != peerUserId {
-                    continue
-                }
                 if MeshRouter.sendToAddress(
                     address: address,
                     frame: encodeOutboundEnvelopeFrame(envelope)
@@ -4349,31 +4345,6 @@ final class MeshController: ObservableObject, @unchecked Sendable {
         ) else { return false }
         GossipState.seenIds.record(msgId: authored.envelope.msgId)
         return existing == nil || existing!.throughLamport < authored.envelope.throughLamport
-    }
-
-    /// Android `backfillOutboundAuthoredEnvelope` twin. Re-seals one locally
-    /// authored message the outbound queue no longer holds a sealed copy of,
-    /// so this peer's digest can be answered for that lamport.
-    ///
-    /// Core decides what happens to the rebuilt envelope beyond being returned
-    /// here (`outbound_retirement.rs`, #283). A row can be missing because it
-    /// predates the outbound-envelope table, because a delivered receipt
-    /// retired it, or because a newer generation of a snapshot kind superseded
-    /// it; only the first belongs back in the queue, and only core knows which
-    /// case this is. This function never assumes: it asks, sends what comes
-    /// back, and leaves the queue to the store. The returned `msgId` is the
-    /// message's own persisted id, so `GossipState.seenIds` and the
-    /// `alreadyOffered` bound in `handleDigest` both keep recognising a
-    /// retransmission as one.
-    private func backfillOutbound(identity: Identity, contact: Contact, message: StoredMessage) -> OutboundEnvelope? {
-        guard let authored = try? store.backfillPairwiseEnvelope(
-            identity: identity,
-            contact: contact,
-            message: message,
-            replyToMsgId: nil
-        ) else { return nil }
-        GossipState.seenIds.record(msgId: authored.envelope.msgId)
-        return authored.envelope
     }
 
     /// Android `carryForeignEnvelope` twin. Returns `true` if the store

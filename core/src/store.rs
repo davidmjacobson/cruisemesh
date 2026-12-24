@@ -920,6 +920,8 @@ pub struct OutgoingReceiptEnvelope {
 #[derive(uniffi::Object)]
 pub struct MessageStore {
     pub(crate) conn: Mutex<Connection>,
+    /// See [`crate::digest_answer`].
+    pub(crate) confirmed_offers: Mutex<crate::digest_answer::ConfirmedOffers>,
     /// FC2 test-only instrumentation: counts how many `sealed` envelope
     /// blobs the digest-spray queries
     /// ([`MessageStore::carried_envelopes_for_peer_sync`],
@@ -1429,6 +1431,7 @@ impl MessageStore {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            confirmed_offers: Mutex::default(),
             #[cfg(test)]
             sealed_reads: std::sync::atomic::AtomicU64::new(0),
         })
@@ -2117,6 +2120,7 @@ fn sanitize_restore_contents(
             "delivery_metrics",
             "consumed_hidden_msg_ids",
             "consumed_hidden_lamports",
+            "peer_held_positions",
         ] {
             tx.execute(&format!("DELETE FROM {table}"), [])
                 .map_err(store_err)?;
@@ -3111,6 +3115,8 @@ impl MessageStore {
 
     /// Expiry of a locally-authored message's durable outbound envelope.
     /// This remains available after the retry queue prunes expired ciphertext.
+    /// `None` in a group, where some members may well have the message: one
+    /// expiry cannot say whether it was delivered.
     ///
     /// Person-level, with §5's lowest-device-id tie-break: this device's own
     /// authored rows are on the legacy stream, which that ordering names first.
@@ -3124,6 +3130,7 @@ impl MessageStore {
         conn.query_row(
             "SELECT outbound_expiry FROM messages
              WHERE chat_id = ?1 AND sender_user_id = ?2 AND lamport = ?3
+               AND NOT EXISTS (SELECT 1 FROM groups WHERE group_id = ?1)
              ORDER BY sender_device_id ASC
              LIMIT 1",
             params![chat_id, sender_user_id, lamport as i64],
@@ -3583,8 +3590,11 @@ impl MessageStore {
     }
 
     /// A sync digest for `chat_id` (DESIGN.md §7.3): one [`DigestEntry`] per
-    /// distinct sender who has ever posted in this chat, each with their
-    /// [`MessageStore::highest_contiguous_lamport`]. Ordered by
+    /// distinct sender who has ever posted in this chat, each with the lamport
+    /// through which this device has handled everything they sent. That counts
+    /// [`MessageStore::consumed_hidden_lamports`], the control messages that
+    /// left no row, such as a kind this build does not know: no resend could
+    /// ever fill those positions. Ordered by
     /// `sender_user_id` for a deterministic wire encoding. See the module
     /// docs for why this covers only the contiguous-lamport half of §7.3's
     /// digest (the recent-msg_id bloom filter is deferred).
@@ -3592,8 +3602,10 @@ impl MessageStore {
         let conn = lock_conn(&self.conn);
         let mut stmt = conn
             .prepare(
-                "SELECT DISTINCT sender_user_id FROM messages
-                 WHERE chat_id = ?1 ORDER BY sender_user_id ASC",
+                "SELECT sender_user_id FROM messages WHERE chat_id = ?1
+                 UNION
+                 SELECT sender_user_id FROM consumed_hidden_lamports WHERE chat_id = ?1
+                 ORDER BY sender_user_id ASC",
             )
             .map_err(store_err)?;
         let senders = stmt
@@ -3604,8 +3616,7 @@ impl MessageStore {
 
         let mut entries = Vec::with_capacity(senders.len());
         for sender_user_id in senders {
-            let through_lamport =
-                highest_contiguous_lamport_locked(&conn, &chat_id, &sender_user_id)?;
+            let through_lamport = held_through_locked(&conn, &chat_id, &sender_user_id)?;
             entries.push(DigestEntry {
                 sender_user_id,
                 through_lamport,
@@ -5972,6 +5983,11 @@ impl MessageStore {
         .map_err(store_err)?;
         tx.execute(
             "DELETE FROM consumed_hidden_lamports WHERE chat_id = ?1",
+            params![user_id],
+        )
+        .map_err(store_err)?;
+        tx.execute(
+            "DELETE FROM peer_held_positions WHERE peer_user_id = ?1",
             params![user_id],
         )
         .map_err(store_err)?;
@@ -9165,6 +9181,37 @@ fn highest_contiguous_lamport_locked(
              ORDER BY lamport ASC",
         )
         .map_err(store_err)?;
+    contiguous_from_one(&mut stmt, chat_id, sender_user_id)
+}
+
+/// [`highest_contiguous_lamport_locked`] over everything this device handled,
+/// whether or not it left a message row. What a digest reports. Receipts are
+/// consumed at lamport 0, outside the stream.
+fn held_through_locked(
+    conn: &Connection,
+    chat_id: &[u8],
+    sender_user_id: &[u8],
+) -> Result<u64, CoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT lamport FROM messages
+             WHERE chat_id = ?1 AND sender_user_id = ?2
+             UNION
+             SELECT lamport FROM consumed_hidden_lamports
+             WHERE chat_id = ?1 AND sender_user_id = ?2 AND lamport > 0
+             ORDER BY lamport ASC",
+        )
+        .map_err(store_err)?;
+    contiguous_from_one(&mut stmt, chat_id, sender_user_id)
+}
+
+/// The end of the unbroken run `1, 2, 3, ...` in `stmt`'s distinct, ascending
+/// lamports.
+fn contiguous_from_one(
+    stmt: &mut rusqlite::Statement<'_>,
+    chat_id: &[u8],
+    sender_user_id: &[u8],
+) -> Result<u64, CoreError> {
     let lamports = stmt
         .query_map(params![chat_id, sender_user_id], |row| row.get::<_, i64>(0))
         .map_err(store_err)?;
@@ -9552,6 +9599,34 @@ fn load_group_members(conn: &Connection, group_id: &[u8]) -> Result<Vec<Vec<u8>>
 
 pub(crate) fn store_err(e: rusqlite::Error) -> CoreError {
     CoreError::Store(e.to_string())
+}
+
+/// Whether a failed [`MessageStore::open`] describes the phone's condition
+/// rather than a damaged database: storage is full, another connection holds
+/// the lock, or the file cannot be read or written yet (iOS keeps it
+/// encrypted until the first unlock after a restart).
+///
+/// A shell must keep the database file and try again when this is true.
+/// Setting the file aside and starting fresh is only right when it is false,
+/// because the history and contacts inside are otherwise intact.
+///
+/// `error_text` is the text of the error `open` returned. The match is on
+/// SQLite's own fixed messages (`sqlite3_errstr`), which survive the trip
+/// through [`CoreError::Store`]; the result code does not.
+#[uniffi::export]
+pub fn store_open_failure_is_temporary(error_text: String) -> bool {
+    const TEMPORARY: [&str; 9] = [
+        "unable to open database file",
+        "database or disk is full",
+        "disk I/O error",
+        "database is locked",
+        "database table is locked",
+        "attempt to write a readonly database",
+        "authorization denied",
+        "access permission denied",
+        "out of memory",
+    ];
+    TEMPORARY.iter().any(|text| error_text.contains(text))
 }
 
 fn validate_msg_id(field: &str, msg_id: &[u8]) -> Result<(), CoreError> {
@@ -10186,6 +10261,13 @@ CREATE INDEX IF NOT EXISTS idx_consumed_hidden_expiry
 -- a visible message can sit on either side of a control-message lamport for as
 -- long as the user keeps the conversation, and forgetting the middle later
 -- would resurrect a false messages-still-arriving gap.
+-- The furthest position each peer has reported holding of our stream in a
+-- 1:1 chat. A peer reporting less than this was reset; see `digest_answer.rs`.
+CREATE TABLE IF NOT EXISTS peer_held_positions (
+    peer_user_id    BLOB    PRIMARY KEY,
+    through_lamport INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS consumed_hidden_lamports (
     chat_id       BLOB    NOT NULL,
     sender_user_id BLOB   NOT NULL,
@@ -18911,7 +18993,13 @@ mod tests {
             .unwrap();
         assert_eq!(stored.len(), 1);
         let rebuilt = store
-            .backfill_pairwise_envelope(alice.clone(), bob_contact.clone(), stored[0].clone(), None)
+            .backfill_pairwise_envelope(
+                alice.clone(),
+                bob_contact.clone(),
+                stored[0].clone(),
+                None,
+                1_700_000_001_000,
+            )
             .unwrap();
         assert_eq!(rebuilt.envelope.lamport, authored.envelope.lamport);
         assert_eq!(rebuilt.envelope.kind, crate::KIND_TEXT);
@@ -21918,5 +22006,75 @@ mod tests {
             .insert_message(msg(b"chat", b"sender", 1, "still works"))
             .unwrap());
         assert_eq!(store.messages_for_chat(b"chat".to_vec()).unwrap().len(), 1);
+    }
+
+    // --- Which failed opens may set the database aside ----------------------
+
+    fn open_error(path: &std::path::Path) -> String {
+        match MessageStore::open(path.to_string_lossy().into_owned()) {
+            Ok(_) => panic!("open should have failed"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_damaged_database_is_not_a_temporary_open_failure() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("cruisemesh-damaged-{unique}.sqlite"));
+        std::fs::write(&path, vec![0x5A; 8192]).unwrap();
+        let error = open_error(&path);
+        assert!(!store_open_failure_is_temporary(error.clone()), "{error}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_unreachable_or_locked_database_is_a_temporary_open_failure() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cruisemesh-unreachable-{unique}"));
+        // The parent directory does not exist, so SQLite cannot open a file
+        // there at all: the same CANTOPEN a still-locked phone produces.
+        let error = open_error(&dir.join("messages.sqlite"));
+        assert!(store_open_failure_is_temporary(error.clone()), "{error}");
+
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("messages.sqlite");
+        drop(MessageStore::open(path.to_string_lossy().into_owned()).unwrap());
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        // Asked through a bare connection rather than `open`, whose own
+        // five-second busy timeout would only slow this down.
+        let waiter = Connection::open(&path).unwrap();
+        waiter.pragma_update(None, "busy_timeout", 0).unwrap();
+        let error = store_err(waiter.execute_batch("BEGIN IMMEDIATE").unwrap_err()).to_string();
+        assert!(store_open_failure_is_temporary(error.clone()), "{error}");
+        drop(waiter);
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_conditions_are_temporary_open_failures() {
+        for code in [
+            rusqlite::ffi::SQLITE_FULL,
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_CANTOPEN,
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_READONLY,
+        ] {
+            let text = unsafe { std::ffi::CStr::from_ptr(rusqlite::ffi::sqlite3_errstr(code)) };
+            let text = text.to_string_lossy().into_owned();
+            assert!(store_open_failure_is_temporary(text.clone()), "{text}");
+        }
+        for code in [rusqlite::ffi::SQLITE_CORRUPT, rusqlite::ffi::SQLITE_NOTADB] {
+            let text = unsafe { std::ffi::CStr::from_ptr(rusqlite::ffi::sqlite3_errstr(code)) };
+            let text = text.to_string_lossy().into_owned();
+            assert!(!store_open_failure_is_temporary(text.clone()), "{text}");
+        }
     }
 }

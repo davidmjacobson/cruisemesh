@@ -1,10 +1,12 @@
 package com.cruisemesh.app.chat
 
+import java.util.concurrent.Executor
 import android.util.Log
 import com.cruisemesh.app.media.AttachmentPayload
 import com.cruisemesh.app.media.KIND_ATTACHMENT_MANIFEST
 import com.cruisemesh.app.media.KIND_REACTION
 import com.cruisemesh.app.mesh.MeshRouter
+import com.cruisemesh.app.mesh.NewMail
 import com.cruisemesh.app.mesh.RelaySyncEvents
 import com.cruisemesh.app.mesh.encodeOutboundEnvelopeFrame
 import uniffi.cruisemesh_core.Contact
@@ -70,6 +72,7 @@ enum class SendResult {
 class RealMeshSender(
     private val store: MessageStore,
     private val identity: Identity,
+    private val transmit: Executor = OutboundTransmit.executor,
 ) : MeshSender {
     override fun sendText(contact: Contact, text: String, replyToMsgId: ByteArray?): SendResult =
         enqueueAuthored(
@@ -141,8 +144,14 @@ class RealMeshSender(
         }
 
         val (chatId, ackedDelivered) = queued
+        ChatEvents.notifyChatChanged(chatId)
+        NewMail.noteDirect(contact.userId, ackedDelivered)
+        transmit.execute { transmitPending(contact, chatId, ackedDelivered, logLabel) }
+        return SendResult.STORED
+    }
+
+    private fun transmitPending(contact: Contact, chatId: ByteArray, ackedDelivered: ULong, logLabel: String) {
         try {
-            ChatEvents.notifyChatChanged(chatId)
             RelaySyncEvents.requestSync()
 
             // Preserve causal order during the one-sided friending window. The
@@ -173,6 +182,5 @@ class RealMeshSender(
             // transport must leave the message visible and queued for retry.
             Log.w(TAG, "$logLabel: stored locally; immediate delivery will retry", e)
         }
-        return SendResult.STORED
     }
 }

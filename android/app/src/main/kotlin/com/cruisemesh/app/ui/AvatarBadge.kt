@@ -24,6 +24,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -98,9 +99,14 @@ fun AvatarBadge(
                         modifier = Modifier.size(size * 0.42f),
                     )
                 } else {
+                    // The circle does not grow with the text size setting, so
+                    // neither may the letters past what fits inside it.
+                    val style = MaterialTheme.typography.titleMedium
+                    val fontSize = with(LocalDensity.current) { minOf(style.fontSize.toPx(), (size * 0.5f).toPx()).toSp() }
                     Text(
                         text = initials,
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        maxLines = 1,
+                        style = style.copy(fontWeight = FontWeight.Bold, fontSize = fontSize),
                     )
                 }
             }

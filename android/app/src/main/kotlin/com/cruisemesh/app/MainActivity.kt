@@ -1,5 +1,6 @@
 package com.cruisemesh.app
 
+import kotlinx.coroutines.NonCancellable
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
@@ -98,7 +99,10 @@ import com.cruisemesh.app.friending.SharedCardImport
 import com.cruisemesh.app.friending.WaitingToConnectScreen
 import com.cruisemesh.app.identity.FirstRunDestination
 import com.cruisemesh.app.identity.FirstRunRouter
-import com.cruisemesh.app.identity.IdentityStore
+import com.cruisemesh.app.identity.AccountGate
+import com.cruisemesh.app.identity.AccountNotices
+import com.cruisemesh.app.notify.ReadMarker
+import java.util.concurrent.atomic.AtomicBoolean
 import com.cruisemesh.app.identity.OnboardingStore
 import com.cruisemesh.app.identity.TermsAcceptanceStore
 import com.cruisemesh.app.identity.backup.BackupExportScreen
@@ -168,7 +172,6 @@ import uniffi.cruisemesh_core.deepLinkRoute
 import uniffi.cruisemesh_core.fingerprintWords
 import uniffi.cruisemesh_core.friendCardMatch
 import uniffi.cruisemesh_core.formatUserId
-import uniffi.cruisemesh_core.generateIdentity
 import uniffi.cruisemesh_core.Contact
 import uniffi.cruisemesh_core.ContactDelivery
 import uniffi.cruisemesh_core.contactDelivery
@@ -298,10 +301,26 @@ fun CruiseMeshApp(
     pendingDeepLink: PendingDeepLink? = null,
     onPendingDeepLinkConsumed: () -> Unit = {},
 ) {
-    val context = LocalContext.current
-    val identity = remember {
-        IdentityStore.load(context) ?: generateIdentity().also { IdentityStore.save(context, it) }
+    AccountGate { identity ->
+        CruiseMeshAccountApp(
+            identity = identity,
+            appearancePreference = appearancePreference,
+            onAppearancePreferenceChange = onAppearancePreferenceChange,
+            pendingDeepLink = pendingDeepLink,
+            onPendingDeepLinkConsumed = onPendingDeepLinkConsumed,
+        )
     }
+}
+
+@Composable
+private fun CruiseMeshAccountApp(
+    identity: Identity,
+    appearancePreference: AppearancePreference,
+    onAppearancePreferenceChange: (AppearancePreference) -> Unit,
+    pendingDeepLink: PendingDeepLink?,
+    onPendingDeepLinkConsumed: () -> Unit,
+) {
+    val context = LocalContext.current
     val navController = rememberNavController()
     // A tapped LAN address link waits here for the person's answer; see
     // [LanEndpointLinkDecision] for why a link never dials on its own. Only the
@@ -687,30 +706,29 @@ private fun OnboardingRoute(
     var displayName by remember { mutableStateOf(ProfileStore.loadStoredDisplayName(context)) }
     var avatarPath by remember { mutableStateOf(ProfilePhotoStore.loadAvatarPath(context)) }
     val permissions = rememberSetupPermissionState()
-    val pickPhotoLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia(),
-    ) { uri ->
-        if (uri != null) {
-            val saved = ProfilePhotoStore.saveFromUri(context, uri)
+    val photoScope = rememberCoroutineScope()
+    fun savePhoto(uri: Uri) {
+        photoScope.launch(NonCancellable) {
+            val saved = withContext(Dispatchers.IO) { ProfilePhotoStore.saveFromUri(context, uri) }
             if (saved != null) {
                 avatarPath = saved
                 ProfileStore.bumpOwnAvatarEpoch(context)
             }
         }
     }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    val pickPhotoLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) savePhoto(uri)
+    }
+    // Saved: Android often drops this app while the camera is in front of it.
+    var pendingCameraUri by rememberSaveable { mutableStateOf<Uri?>(null) }
     val takePhotoLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.TakePicture(),
     ) { success ->
         val uri = pendingCameraUri
         pendingCameraUri = null
-        if (success && uri != null) {
-            val saved = ProfilePhotoStore.saveFromUri(context, uri)
-            if (saved != null) {
-                avatarPath = saved
-                ProfileStore.bumpOwnAvatarEpoch(context)
-            }
-        }
+        if (success && uri != null) savePhoto(uri)
     }
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -1130,19 +1148,29 @@ private fun MeshStatusDotColor?.toComposeColor(): androidx.compose.ui.graphics.C
     }
 }
 
+private val profileSentThisLaunch = AtomicBoolean(false)
+
 @Composable
 private fun HomeRoute(identity: Identity, navController: NavHostController) {
     val context = LocalContext.current
     val store = remember { AppStore.get(context) }
     LaunchedEffect(Unit) {
-        ProfileSyncSender.queueToAllContacts(
-            context,
-            store,
-            identity,
-            ProfileStore.loadOwnAvatarEpoch(context),
-        )
-        FriendDirectorySender.queueToAllContacts(context, store, identity)
+        // Once per launch, not once per visit: leaving a chat rebuilds this
+        // screen, and each pass writes, seals and sends every friend a fresh
+        // copy of this person's photo. Real changes send their own update.
+        if (!profileSentThisLaunch.compareAndSet(false, true)) return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            ProfileSyncSender.queueToAllContacts(
+                context,
+                store,
+                identity,
+                ProfileStore.loadOwnAvatarEpoch(context),
+            )
+            FriendDirectorySender.queueToAllContacts(context, store, identity)
+        }
     }
+    var historyResetNotice by remember { mutableStateOf(AccountNotices.historyReset(context)) }
+    var accountReplacedNotice by remember { mutableStateOf(AccountNotices.accountReplaced(context)) }
     val runtimeStatus by MeshRuntimeStatus.state.collectAsState()
     val bluetoothAudioConnected by MeshRuntimeStatus.bluetoothAudioConnected.collectAsState()
     val nearbyPeerIds by MeshConnectivityStatus.nearbyPeerIds.collectAsState()
@@ -1456,17 +1484,7 @@ private fun HomeRoute(identity: Identity, navController: NavHostController) {
         },
         onMarkRead = { summary ->
             summaryScope.launch(Dispatchers.IO) {
-                val senderIds = if (summary.isGroup) {
-                    summary.group?.memberUserIds.orEmpty().filterNot { it.contentEquals(identity.userId) }
-                } else {
-                    listOf(summary.chatId)
-                }
-                for (senderId in senderIds) {
-                    val through = store.highestLamport(summary.chatId, senderId)
-                    if (through > 0uL) {
-                        store.recordOutgoingReceipt(summary.chatId, senderId, RECEIPT_TYPE_READ, through)
-                    }
-                }
+                ReadMarker.markRead(store, identity.userId, summary.chatId, summary.isGroup)
                 MessageNotifier.cancel(context, summary.chatId)
                 scheduleSummaryReload(immediate = true)
             }
@@ -1485,6 +1503,16 @@ private fun HomeRoute(identity: Identity, navController: NavHostController) {
         sailChecklistProgress = sailChecklistProgress,
         onSailChecklistClick = { navController.navigate("sailChecklist") },
         onDismissSailChecklist = { SailChecklistCardStore.dismiss(context) },
+        historyResetNotice = historyResetNotice,
+        onDismissHistoryReset = {
+            AccountNotices.dismissHistoryReset(context)
+            historyResetNotice = false
+        },
+        accountReplacedNotice = accountReplacedNotice,
+        onDismissAccountReplaced = {
+            AccountNotices.dismissAccountReplaced(context)
+            accountReplacedNotice = false
+        },
         ownCloneWarning = ownCloneWarning,
         onDismissOwnCloneWarning = {
             summaryScope.launch(Dispatchers.IO) {

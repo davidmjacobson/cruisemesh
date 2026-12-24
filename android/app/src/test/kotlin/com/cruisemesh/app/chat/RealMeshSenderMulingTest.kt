@@ -131,7 +131,7 @@ class RealMeshSenderMulingTest {
         val mule = generateIdentity()
         val bobContact = contactFor(bob, "Bob")
         val store = MessageStore.open(":memory:")
-        val sender = RealMeshSender(store, alice)
+        val sender = RealMeshSender(store, alice, Runnable::run)
 
         val sentFrames = mutableListOf<Pair<String, ByteArray>>()
         MeshRouter.registerCentral { address, frame -> sentFrames += address to frame }
@@ -159,7 +159,7 @@ class RealMeshSenderMulingTest {
         val mule = generateIdentity()
         val bobContact = contactFor(bob, "Bob")
         val store = MessageStore.open(":memory:")
-        val sender = RealMeshSender(store, alice)
+        val sender = RealMeshSender(store, alice, Runnable::run)
 
         val sentFrames = mutableListOf<Pair<String, ByteArray>>()
         MeshRouter.registerCentral { address, frame -> sentFrames += address to frame }
@@ -195,7 +195,7 @@ class RealMeshSenderMulingTest {
         MeshRouter.onConnected("BOB-ADDR", MeshRouterState.Transport.CENTRAL)
         MeshRouter.onHello("BOB-ADDR", bob.userId)
 
-        RealMeshSender(store, alice).sendText(bobContact, "hi")
+        RealMeshSender(store, alice, Runnable::run).sendText(bobContact, "hi")
 
         val pending = store.outboundEnvelopesAfter(bob.userId, alice.userId, 0uL).sortedBy { it.lamport }
         assertEquals(2, pending.size)
@@ -210,7 +210,7 @@ class RealMeshSenderMulingTest {
         val bob = generateIdentity()
         val bobContact = contactFor(bob, "Bob")
         val store = MessageStore.open(":memory:")
-        val sender = RealMeshSender(store, alice)
+        val sender = RealMeshSender(store, alice, Runnable::run)
 
         val sentFrames = mutableListOf<Pair<String, ByteArray>>()
         MeshRouter.registerCentral { address, frame -> sentFrames += address to frame }
@@ -236,7 +236,7 @@ class RealMeshSenderMulingTest {
         )
         val store = MessageStore.open(":memory:")
 
-        val result = RealMeshSender(store, alice).sendText(invalidContact, "keep this draft")
+        val result = RealMeshSender(store, alice, Runnable::run).sendText(invalidContact, "keep this draft")
 
         assertEquals(SendResult.FAILED, result)
         assertEquals(0, store.messagesForChat(invalidContact.userId).size)
@@ -254,7 +254,7 @@ class RealMeshSenderMulingTest {
         MeshRouter.onConnected("BOB-ADDR", MeshRouterState.Transport.CENTRAL)
         MeshRouter.onHello("BOB-ADDR", bob.userId)
 
-        val result = RealMeshSender(store, alice).sendText(bobContact, "persist before radio")
+        val result = RealMeshSender(store, alice, Runnable::run).sendText(bobContact, "persist before radio")
 
         assertEquals(SendResult.STORED, result)
         assertEquals(1, store.messagesForChat(bobContact.userId).size)
@@ -267,7 +267,7 @@ class RealMeshSenderMulingTest {
         val bob = generateIdentity()
         val bobContact = contactFor(bob, "Bob")
         val store = MessageStore.open(":memory:")
-        val sender = RealMeshSender(store, alice)
+        val sender = RealMeshSender(store, alice, Runnable::run)
 
         sender.sendText(bobContact, "original")
         val originalEnvelope = store

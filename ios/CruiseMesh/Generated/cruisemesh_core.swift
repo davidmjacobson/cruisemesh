@@ -3973,6 +3973,21 @@ public protocol CoreSprayPolicyProtocol : AnyObject {
     func noteLinkClosed(linkKey: String, nowMs: Int64) 
     
     /**
+     * The person using this device wrote something for this peer.
+     *
+     * The cadence gate exists because a reconnect on its own says nothing new,
+     * and holds the whole exchange for up to a minute. A message written since
+     * the last exchange *is* new, and two people passing in a corridor may not
+     * have that minute. So the mail is remembered here and handed over by
+     * [`Self::take_new_mail`] on the next reconnect the gate holds back.
+     *
+     * Call it for what a person sends, never for profile, endpoint or receipt
+     * traffic: what keeps this from reopening issue #280 is that each entry
+     * costs somebody a tap on Send.
+     */
+    func noteNewMail(peerKey: String, chatId: Data, afterLamport: UInt64, nowMs: Int64) 
+    
+    /**
      * Evidence that sprays toward this peer are achieving something: a
      * receipt consumed from it, or carried copies it confirmed holding.
      *
@@ -3989,6 +4004,17 @@ public protocol CoreSprayPolicyProtocol : AnyObject {
      * Diagnostics and tests.
      */
     func quietRounds(peerKey: String)  -> UInt32
+    
+    /**
+     * Mail to hand this peer now, although [`Self::may_spray`] refused the
+     * exchange. Empty when nothing was written since the last hand-over, which
+     * is what every reconnect of a flapping link gets.
+     *
+     * Taking it forgets it, so a flapping link cannot replay it; a caller that
+     * could not send must note it again. The cadence is neither consulted nor
+     * armed, and a link with no burst allowance left keeps its mail for later.
+     */
+    func takeNewMail(peerKey: String, linkKey: String, nowMs: Int64)  -> [CoreNewMail]
     
 }
 
@@ -4212,6 +4238,29 @@ open func noteLinkClosed(linkKey: String, nowMs: Int64) {try! rustCall() {
 }
     
     /**
+     * The person using this device wrote something for this peer.
+     *
+     * The cadence gate exists because a reconnect on its own says nothing new,
+     * and holds the whole exchange for up to a minute. A message written since
+     * the last exchange *is* new, and two people passing in a corridor may not
+     * have that minute. So the mail is remembered here and handed over by
+     * [`Self::take_new_mail`] on the next reconnect the gate holds back.
+     *
+     * Call it for what a person sends, never for profile, endpoint or receipt
+     * traffic: what keeps this from reopening issue #280 is that each entry
+     * costs somebody a tap on Send.
+     */
+open func noteNewMail(peerKey: String, chatId: Data, afterLamport: UInt64, nowMs: Int64) {try! rustCall() {
+    uniffi_cruisemesh_core_fn_method_corespraypolicy_note_new_mail(self.uniffiClonePointer(),
+        FfiConverterString.lower(peerKey),
+        FfiConverterData.lower(chatId),
+        FfiConverterUInt64.lower(afterLamport),
+        FfiConverterInt64.lower(nowMs),$0
+    )
+}
+}
+    
+    /**
      * Evidence that sprays toward this peer are achieving something: a
      * receipt consumed from it, or carried copies it confirmed holding.
      *
@@ -4237,6 +4286,25 @@ open func quietRounds(peerKey: String) -> UInt32 {
     return try!  FfiConverterUInt32.lift(try! rustCall() {
     uniffi_cruisemesh_core_fn_method_corespraypolicy_quiet_rounds(self.uniffiClonePointer(),
         FfiConverterString.lower(peerKey),$0
+    )
+})
+}
+    
+    /**
+     * Mail to hand this peer now, although [`Self::may_spray`] refused the
+     * exchange. Empty when nothing was written since the last hand-over, which
+     * is what every reconnect of a flapping link gets.
+     *
+     * Taking it forgets it, so a flapping link cannot replay it; a caller that
+     * could not send must note it again. The cadence is neither consulted nor
+     * armed, and a link with no burst allowance left keeps its mail for later.
+     */
+open func takeNewMail(peerKey: String, linkKey: String, nowMs: Int64) -> [CoreNewMail] {
+    return try!  FfiConverterSequenceTypeCoreNewMail.lift(try! rustCall() {
+    uniffi_cruisemesh_core_fn_method_corespraypolicy_take_new_mail(self.uniffiClonePointer(),
+        FfiConverterString.lower(peerKey),
+        FfiConverterString.lower(linkKey),
+        FfiConverterInt64.lower(nowMs),$0
     )
 })
 }
@@ -4993,69 +5061,6 @@ public protocol MessageStoreProtocol : AnyObject {
     func backfillOutgoingReceiptEnvelopes(identity: Identity, nowMs: Int64) throws  -> [Data]
     
     /**
-     * Re-seal one locally authored message for a peer whose gap-aware digest
-     * says it is missing that lamport, when the outbound queue no longer holds
-     * the sealed copy. Both shells' digest responders reach this through
-     * `queuedByLamport[lamport] ?: backfill(...)`.
-     *
-     * A queue row can be absent for three quite different reasons, and #283
-     * made the difference matter. Before it, absence meant only "authored
-     * before the outbound queue table existed", so re-sealing *and re-queuing*
-     * was right. Now it can also mean "retired on proof of delivery" or
-     * "retired because a newer generation of this snapshot kind superseded
-     * it", and re-queuing those would undo the retirement on the next digest —
-     * with the queue regrown, the relay uploader re-posting acknowledged mail,
-     * and (before the identity fix below) a fresh random `msg_id` defeating
-     * every dedupe set on both sides.
-     *
-     * So this function separates the two obligations that used to be one:
-     *
-     * * **Re-sealing is unconditional.** The peer asked for the lamport, and
-     * its digest watermark is the gap-aware contiguous one, so it genuinely
-     * may be missing a message our own MAX-based delivered watermark
-     * covers. Refusing to answer would strand the peer's contiguity
-     * permanently. The returned envelope is for immediate transmission on
-     * the link that asked.
-     * * **Re-queuing is conditional**, on
-     * [`crate::outbound_retirement::backfill_rejoins_the_queue`]: only a row
-     * whose absence is unexplained — genuinely legacy, still undelivered,
-     * still the kind of thing the queue is for — goes back in. A repair copy
-     * never re-enters the relay-upload set or the standing spray set.
-     *
-     * The envelope's identity is the message's own persisted `msg_id`, not a
-     * new random one, so a message re-sealed on ten successive digests carries
-     * one id forever: the peer's seen-set dedupes it, and the once-per-session
-     * hidden-kind offer bound in both shells (which is keyed on `msg_id`)
-     * still bounds it. A pre-`msg_id` legacy row is given one and it is
-     * written back, so the identity is durable from then on.
-     *
-     * A stable identity does mean a peer that already recorded this `msg_id`
-     * as seen drops the retransmission. That is the point nearly everywhere —
-     * a peer that holds the message needs no second copy, and the receive path
-     * deliberately records an id only once handling reached a terminal state,
-     * so an envelope whose store failed stays re-presentable. The one case it
-     * costs anything is a peer that received the envelope and dropped it as
-     * expired: it drops the re-seal too, until its bounded FIFO seen-set
-     * evicts the id. That is the trade-off any stable identity makes, and the
-     * alternative — a fresh random id on every digest — is precisely the
-     * resend chatter the HELLO2 capability flags were introduced to stop.
-     *
-     * Its delivery expiry is [`crate::default_expiry`] from the authoring
-     * timestamp — the flat default, deliberately not the per-kind authored
-     * lifetime. The short ephemeral lifetimes are an authoring policy; applied
-     * here they would hand back an envelope that expired the moment it was
-     * built (a thirty-minute lifetime measured from a two-day-old timestamp),
-     * which the shells would frame anyway and the recipient's inbound gate
-     * would drop as expired — dead bytes on the most constrained link, and a
-     * hole in the peer's stream that could never close. A stale endpoint
-     * inside such an envelope is still refused: the payload's own validity
-     * stamp owns that check (#278) and is untouched by this.
-     *
-     * Repeated calls return the already-persisted envelope when one exists.
-     */
-    func backfillPairwiseEnvelope(identity: Identity, contact: Contact, message: StoredMessage, replyToMsgId: Data?) throws  -> AuthoredEnvelope
-    
-    /**
      * Return the redacted content inventory used by both mobile backup UIs.
      * Expired queue rows are excluded because snapshot sanitation removes
      * them regardless of which options the user selects.
@@ -5304,8 +5309,11 @@ public protocol MessageStoreProtocol : AnyObject {
     
     /**
      * A sync digest for `chat_id` (DESIGN.md §7.3): one [`DigestEntry`] per
-     * distinct sender who has ever posted in this chat, each with their
-     * [`MessageStore::highest_contiguous_lamport`]. Ordered by
+     * distinct sender who has ever posted in this chat, each with the lamport
+     * through which this device has handled everything they sent. That counts
+     * [`MessageStore::consumed_hidden_lamports`], the control messages that
+     * left no row, such as a kind this build does not know: no resend could
+     * ever fill those positions. Ordered by
      * `sender_user_id` for a deterministic wire encoding. See the module
      * docs for why this covers only the contiguous-lamport half of §7.3's
      * digest (the recent-msg_id bloom filter is deferred).
@@ -6439,6 +6447,12 @@ public protocol MessageStoreProtocol : AnyObject {
     func deliveryHintsForPeer(peerUserId: Data, nowMs: Int64) throws  -> [Data]
     
     /**
+     * Our messages to `contact` that they are missing, given that their digest
+     * reports holding everything through `peer_has_through`. Oldest first.
+     */
+    func digestAnswer(identity: Identity, contact: Contact, peerHasThrough: UInt64, nowMs: Int64) throws  -> [OutboundEnvelope]
+    
+    /**
      * Store a foreign envelope for later store-and-forward delivery
      * (DESIGN.md §5.3 carry queue). Keyed on `msg_id`, so re-enqueuing an
      * envelope we're already carrying is a no-op (returns `false`); a fresh
@@ -6598,6 +6612,12 @@ public protocol MessageStoreProtocol : AnyObject {
     func getPendingSharedRequest(requesterUserId: Data) throws  -> PendingSharedRequest?
     
     func getSharedRequestDismissal(requesterUserId: Data) throws  -> SharedRequestDismissal?
+    
+    /**
+     * The same for one group: our queued group messages, and invites addressed
+     * to this member, above the position they report.
+     */
+    func groupDigestAnswer(groupId: Data, ownUserId: Data, peerUserId: Data, peerHasThrough: UInt64, nowMs: Int64) throws  -> [OutboundEnvelope]
     
     /**
      * The imported group whose recent-day hints include `hint`, if any --
@@ -7400,6 +7420,8 @@ public protocol MessageStoreProtocol : AnyObject {
     /**
      * Expiry of a locally-authored message's durable outbound envelope.
      * This remains available after the retry queue prunes expired ciphertext.
+     * `None` in a group, where some members may well have the message: one
+     * expiry cannot say whether it was delivered.
      *
      * Person-level, with §5's lowest-device-id tie-break: this device's own
      * authored rows are on the legacy stream, which that ordering names first.
@@ -8819,78 +8841,6 @@ open func backfillOutgoingReceiptEnvelopes(identity: Identity, nowMs: Int64)thro
 }
     
     /**
-     * Re-seal one locally authored message for a peer whose gap-aware digest
-     * says it is missing that lamport, when the outbound queue no longer holds
-     * the sealed copy. Both shells' digest responders reach this through
-     * `queuedByLamport[lamport] ?: backfill(...)`.
-     *
-     * A queue row can be absent for three quite different reasons, and #283
-     * made the difference matter. Before it, absence meant only "authored
-     * before the outbound queue table existed", so re-sealing *and re-queuing*
-     * was right. Now it can also mean "retired on proof of delivery" or
-     * "retired because a newer generation of this snapshot kind superseded
-     * it", and re-queuing those would undo the retirement on the next digest —
-     * with the queue regrown, the relay uploader re-posting acknowledged mail,
-     * and (before the identity fix below) a fresh random `msg_id` defeating
-     * every dedupe set on both sides.
-     *
-     * So this function separates the two obligations that used to be one:
-     *
-     * * **Re-sealing is unconditional.** The peer asked for the lamport, and
-     * its digest watermark is the gap-aware contiguous one, so it genuinely
-     * may be missing a message our own MAX-based delivered watermark
-     * covers. Refusing to answer would strand the peer's contiguity
-     * permanently. The returned envelope is for immediate transmission on
-     * the link that asked.
-     * * **Re-queuing is conditional**, on
-     * [`crate::outbound_retirement::backfill_rejoins_the_queue`]: only a row
-     * whose absence is unexplained — genuinely legacy, still undelivered,
-     * still the kind of thing the queue is for — goes back in. A repair copy
-     * never re-enters the relay-upload set or the standing spray set.
-     *
-     * The envelope's identity is the message's own persisted `msg_id`, not a
-     * new random one, so a message re-sealed on ten successive digests carries
-     * one id forever: the peer's seen-set dedupes it, and the once-per-session
-     * hidden-kind offer bound in both shells (which is keyed on `msg_id`)
-     * still bounds it. A pre-`msg_id` legacy row is given one and it is
-     * written back, so the identity is durable from then on.
-     *
-     * A stable identity does mean a peer that already recorded this `msg_id`
-     * as seen drops the retransmission. That is the point nearly everywhere —
-     * a peer that holds the message needs no second copy, and the receive path
-     * deliberately records an id only once handling reached a terminal state,
-     * so an envelope whose store failed stays re-presentable. The one case it
-     * costs anything is a peer that received the envelope and dropped it as
-     * expired: it drops the re-seal too, until its bounded FIFO seen-set
-     * evicts the id. That is the trade-off any stable identity makes, and the
-     * alternative — a fresh random id on every digest — is precisely the
-     * resend chatter the HELLO2 capability flags were introduced to stop.
-     *
-     * Its delivery expiry is [`crate::default_expiry`] from the authoring
-     * timestamp — the flat default, deliberately not the per-kind authored
-     * lifetime. The short ephemeral lifetimes are an authoring policy; applied
-     * here they would hand back an envelope that expired the moment it was
-     * built (a thirty-minute lifetime measured from a two-day-old timestamp),
-     * which the shells would frame anyway and the recipient's inbound gate
-     * would drop as expired — dead bytes on the most constrained link, and a
-     * hole in the peer's stream that could never close. A stale endpoint
-     * inside such an envelope is still refused: the payload's own validity
-     * stamp owns that check (#278) and is untouched by this.
-     *
-     * Repeated calls return the already-persisted envelope when one exists.
-     */
-open func backfillPairwiseEnvelope(identity: Identity, contact: Contact, message: StoredMessage, replyToMsgId: Data?)throws  -> AuthoredEnvelope {
-    return try  FfiConverterTypeAuthoredEnvelope.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
-    uniffi_cruisemesh_core_fn_method_messagestore_backfill_pairwise_envelope(self.uniffiClonePointer(),
-        FfiConverterTypeIdentity.lower(identity),
-        FfiConverterTypeContact.lower(contact),
-        FfiConverterTypeStoredMessage.lower(message),
-        FfiConverterOptionData.lower(replyToMsgId),$0
-    )
-})
-}
-    
-    /**
      * Return the redacted content inventory used by both mobile backup UIs.
      * Expired queue rows are excluded because snapshot sanitation removes
      * them regardless of which options the user selects.
@@ -9246,8 +9196,11 @@ open func carriedMsgIds(limit: UInt64)throws  -> [Data] {
     
     /**
      * A sync digest for `chat_id` (DESIGN.md §7.3): one [`DigestEntry`] per
-     * distinct sender who has ever posted in this chat, each with their
-     * [`MessageStore::highest_contiguous_lamport`]. Ordered by
+     * distinct sender who has ever posted in this chat, each with the lamport
+     * through which this device has handled everything they sent. That counts
+     * [`MessageStore::consumed_hidden_lamports`], the control messages that
+     * left no row, such as a kind this build does not know: no resend could
+     * ever fill those positions. Ordered by
      * `sender_user_id` for a deterministic wire encoding. See the module
      * docs for why this covers only the contiguous-lamport half of §7.3's
      * digest (the recent-msg_id bloom filter is deferred).
@@ -10802,6 +10755,21 @@ open func deliveryHintsForPeer(peerUserId: Data, nowMs: Int64)throws  -> [Data] 
 }
     
     /**
+     * Our messages to `contact` that they are missing, given that their digest
+     * reports holding everything through `peer_has_through`. Oldest first.
+     */
+open func digestAnswer(identity: Identity, contact: Contact, peerHasThrough: UInt64, nowMs: Int64)throws  -> [OutboundEnvelope] {
+    return try  FfiConverterSequenceTypeOutboundEnvelope.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_cruisemesh_core_fn_method_messagestore_digest_answer(self.uniffiClonePointer(),
+        FfiConverterTypeIdentity.lower(identity),
+        FfiConverterTypeContact.lower(contact),
+        FfiConverterUInt64.lower(peerHasThrough),
+        FfiConverterInt64.lower(nowMs),$0
+    )
+})
+}
+    
+    /**
      * Store a foreign envelope for later store-and-forward delivery
      * (DESIGN.md §5.3 carry queue). Keyed on `msg_id`, so re-enqueuing an
      * envelope we're already carrying is a no-op (returns `false`); a fresh
@@ -11055,6 +11023,22 @@ open func getSharedRequestDismissal(requesterUserId: Data)throws  -> SharedReque
     return try  FfiConverterOptionTypeSharedRequestDismissal.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
     uniffi_cruisemesh_core_fn_method_messagestore_get_shared_request_dismissal(self.uniffiClonePointer(),
         FfiConverterData.lower(requesterUserId),$0
+    )
+})
+}
+    
+    /**
+     * The same for one group: our queued group messages, and invites addressed
+     * to this member, above the position they report.
+     */
+open func groupDigestAnswer(groupId: Data, ownUserId: Data, peerUserId: Data, peerHasThrough: UInt64, nowMs: Int64)throws  -> [OutboundEnvelope] {
+    return try  FfiConverterSequenceTypeOutboundEnvelope.lift(try rustCallWithError(FfiConverterTypeCoreError.lift) {
+    uniffi_cruisemesh_core_fn_method_messagestore_group_digest_answer(self.uniffiClonePointer(),
+        FfiConverterData.lower(groupId),
+        FfiConverterData.lower(ownUserId),
+        FfiConverterData.lower(peerUserId),
+        FfiConverterUInt64.lower(peerHasThrough),
+        FfiConverterInt64.lower(nowMs),$0
     )
 })
 }
@@ -12259,6 +12243,8 @@ open func outboundEnvelopesAfter(chatId: Data, senderUserId: Data, afterLamport:
     /**
      * Expiry of a locally-authored message's durable outbound envelope.
      * This remains available after the retry queue prunes expired ciphertext.
+     * `None` in a group, where some members may well have the message: one
+     * expiry cannot say whether it was delivered.
      *
      * Person-level, with §5's lowest-device-id tie-break: this device's own
      * authored rows are on the legacy stream, which that ordering names first.
@@ -20045,6 +20031,76 @@ public func FfiConverterTypeCoreMessageTarget_lift(_ buf: RustBuffer) throws -> 
 #endif
 public func FfiConverterTypeCoreMessageTarget_lower(_ value: CoreMessageTarget) -> RustBuffer {
     return FfiConverterTypeCoreMessageTarget.lower(value)
+}
+
+
+/**
+ * Where one chat's not-yet-handed-over mail starts: every envelope this
+ * device authored in `chat_id` above `after_lamport`.
+ */
+public struct CoreNewMail {
+    public var chatId: Data
+    public var afterLamport: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(chatId: Data, afterLamport: UInt64) {
+        self.chatId = chatId
+        self.afterLamport = afterLamport
+    }
+}
+
+
+
+extension CoreNewMail: Equatable, Hashable {
+    public static func ==(lhs: CoreNewMail, rhs: CoreNewMail) -> Bool {
+        if lhs.chatId != rhs.chatId {
+            return false
+        }
+        if lhs.afterLamport != rhs.afterLamport {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(chatId)
+        hasher.combine(afterLamport)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCoreNewMail: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CoreNewMail {
+        return
+            try CoreNewMail(
+                chatId: FfiConverterData.read(from: &buf), 
+                afterLamport: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CoreNewMail, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.chatId, into: &buf)
+        FfiConverterUInt64.write(value.afterLamport, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreNewMail_lift(_ buf: RustBuffer) throws -> CoreNewMail {
+    return try FfiConverterTypeCoreNewMail.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCoreNewMail_lower(_ value: CoreNewMail) -> RustBuffer {
+    return FfiConverterTypeCoreNewMail.lower(value)
 }
 
 
@@ -49354,6 +49410,31 @@ fileprivate struct FfiConverterSequenceTypeCoreMessageReceivedAt: FfiConverterRu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeCoreNewMail: FfiConverterRustBuffer {
+    typealias SwiftType = [CoreNewMail]
+
+    public static func write(_ value: [CoreNewMail], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCoreNewMail.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CoreNewMail] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CoreNewMail]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCoreNewMail.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeCorePersonHealthInput: FfiConverterRustBuffer {
     typealias SwiftType = [CorePersonHealthInput]
 
@@ -57156,6 +57237,27 @@ public func shouldResendLanEndpoint(previousSignature: String?, previousSentAtMs
 })
 }
 /**
+ * Whether a failed [`MessageStore::open`] describes the phone's condition
+ * rather than a damaged database: storage is full, another connection holds
+ * the lock, or the file cannot be read or written yet (iOS keeps it
+ * encrypted until the first unlock after a restart).
+ *
+ * A shell must keep the database file and try again when this is true.
+ * Setting the file aside and starting fresh is only right when it is false,
+ * because the history and contacts inside are otherwise intact.
+ *
+ * `error_text` is the text of the error `open` returned. The match is on
+ * SQLite's own fixed messages (`sqlite3_errstr`), which survive the trip
+ * through [`CoreError::Store`]; the result code does not.
+ */
+public func storeOpenFailureIsTemporary(errorText: String) -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_cruisemesh_core_fn_func_store_open_failure_is_temporary(
+        FfiConverterString.lower(errorText),$0
+    )
+})
+}
+/**
  * Verify the ticket signature and all bindings needed by the candidate.
  */
 public func verifyIntroductionTicket(ticket: IntroductionTicket, introducerSignPk: Data, expectedCandidateUserId: Data, expectedInviteeUserId: Data, expectedCandidatePolicyRevision: UInt64, nowMs: Int64)throws  -> Bool {
@@ -58383,6 +58485,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_func_should_resend_lan_endpoint() != 5099) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_cruisemesh_core_checksum_func_store_open_failure_is_temporary() != 18796) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_cruisemesh_core_checksum_func_verify_introduction_ticket() != 3092) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -58713,10 +58818,16 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_method_corespraypolicy_note_link_closed() != 17327) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_cruisemesh_core_checksum_method_corespraypolicy_note_new_mail() != 24033) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_cruisemesh_core_checksum_method_corespraypolicy_note_receipt_progress() != 38513) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_corespraypolicy_quiet_rounds() != 64566) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_cruisemesh_core_checksum_method_corespraypolicy_take_new_mail() != 4063) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_lannoisesession_decrypt_record() != 12115) {
@@ -58797,9 +58908,6 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_method_messagestore_backfill_outgoing_receipt_envelopes() != 46042) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cruisemesh_core_checksum_method_messagestore_backfill_pairwise_envelope() != 38262) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_backup_inventory() != 55991) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -58842,7 +58950,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_method_messagestore_carried_msg_ids() != 34000) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cruisemesh_core_checksum_method_messagestore_chat_digest() != 38268) {
+    if (uniffi_cruisemesh_core_checksum_method_messagestore_chat_digest() != 49700) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_chat_preview() != 31454) {
@@ -59034,6 +59142,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_method_messagestore_delivery_hints_for_peer() != 55681) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_cruisemesh_core_checksum_method_messagestore_digest_answer() != 6571) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_enqueue_carried_envelope() != 34720) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -59074,6 +59185,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_get_shared_request_dismissal() != 30817) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_cruisemesh_core_checksum_method_messagestore_group_digest_answer() != 35462) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_group_matching_hint() != 19074) {
@@ -59247,7 +59361,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_cruisemesh_core_checksum_method_messagestore_outbound_envelopes_after() != 35551) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_cruisemesh_core_checksum_method_messagestore_outbound_message_expiry() != 133) {
+    if (uniffi_cruisemesh_core_checksum_method_messagestore_outbound_message_expiry() != 45100) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_cruisemesh_core_checksum_method_messagestore_outgoing_receipt_envelope() != 31920) {

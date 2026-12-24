@@ -363,14 +363,11 @@ private fun ConversationScaffoldContent(
     } // Box
 }
 
-/** Default snackbar copy for a failed send -- the message itself stays visible in the composer/list either way. */
-internal const val SEND_FAILURE_MESSAGE = "Couldn't send. Your message is still here."
-
 /** Shows [message] in [snackbarHostState] via [scope]. Shared send-failure snackbar for [ChatScreen] and [GroupChatScreen]. */
 fun showSendFailureSnackbar(
     scope: CoroutineScope,
     snackbarHostState: SnackbarHostState,
-    message: String = SEND_FAILURE_MESSAGE,
+    message: String,
 ) {
     scope.launch { snackbarHostState.showSnackbar(message) }
 }
